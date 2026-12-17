@@ -2545,6 +2545,8 @@ def page_detalle():
                 <div class="detail-value">{ci.strftime('%d/%m/%Y')} · {esc(r['check_in_time'])}</div><br>
                 <div class="detail-label">Check-out</div>
                 <div class="detail-value">{co.strftime('%d/%m/%Y')} · {esc(r['check_out_time'])}</div><br>
+                <div class="detail-label">Estadía</div>
+                <div class="detail-value">{_plural((co - ci).days, 'noche')}</div><br>
                 <div class="detail-label">Huéspedes / origen</div>
                 <div class="detail-value">{r['guests']} huéspedes · {esc(r['source'] or 'Directo')}</div>
             </div>
