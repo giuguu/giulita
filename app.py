@@ -340,6 +340,26 @@ st.markdown(
     .cal-bar.start {{ margin-left: 5px; border-top-left-radius: 7px; border-bottom-left-radius: 7px; }}
     .cal-bar.end {{ margin-right: 5px; border-top-right-radius: 7px; border-bottom-right-radius: 7px; }}
 
+    /* Vista general: una fila por departamento, una columna por día. */
+    .tl-wrap {{ overflow: auto; max-height: 82vh; background: {WHITE}; border: 1px solid {LINE}; border-radius: 14px; }}
+    .tl {{ display: grid; width: 100%; }}
+    .tl-name, .tl-condo, .tl-corner {{ position: sticky; left: 0; z-index: 2; grid-column: 1; background: {WHITE}; border-right: 1px solid {LINE}; }}
+    .tl-corner, .tl-head {{ background: {PINK_SOFT}; position: sticky; top: 0; z-index: 3; }}
+    .tl-corner {{ z-index: 4; }}
+    .tl-head {{ text-align: center; padding: 6px 0; font-size: .82rem; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; }}
+    .tl-head small {{ display: block; color: {MUTED}; font-size: .72rem; font-weight: 500; }}
+    .tl-head.today {{ background: {TEXT}; color: {WHITE}; border-radius: 8px; }}
+    .tl-head.today small {{ color: {WHITE}; }}
+    .tl-condo, .tl-condo-fill {{ background: {PINK_LIGHT}; border-top: 1px solid {LINE}; }}
+    .tl-condo {{ color: {FUCHSIA_DARK}; font-size: .86rem; font-weight: 700; padding: 5px 12px; border-right: 0; white-space: nowrap; }}
+    .tl-name {{ padding: 6px 12px; border-top: 1px solid {LINE}; font-size: .92rem; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }}
+    .tl-name small {{ display: block; color: {MUTED}; font-size: .76rem; font-weight: 500; }}
+    .tl-cell {{ border-top: 1px solid {LINE}; border-right: 1px solid #F4EBF0; min-height: 42px; }}
+    .tl-cell.weekend {{ background: {PINK_SOFT}; }}
+    .tl .cal-bar {{ align-self: center; min-width: 0; z-index: 1; padding: 0 6px; }}
+    .tl .cal-bar.start {{ margin-left: 2px; }}
+    .tl .cal-bar.end {{ margin-right: 2px; }}
+
     /* ---------- Departamentos ---------- */
     .building-card {{ position: relative; display: flex; min-height: 150px; border-radius: 12px; overflow: hidden; background: {PLUM}; }}
     .building-card img {{ position: absolute; inset: 0; width: 100%; max-width: none; height: 100%; object-fit: cover; border-radius: 0; }}
@@ -1987,13 +2007,78 @@ def page_inicio():
 # RESERVAS
 # =========================================================
 
+def split_reservations(reservations, today):
+    """Separa las reservas pendientes de las que ya terminaron.
+
+    El archivo se calcula con la fecha de salida; no modifica la base. El día
+    del check-out la reserva sigue pendiente. Las archivadas van de la más
+    reciente a la más antigua.
+    """
+    pending, archived = [], []
+    for r in reservations:
+        ended = date.fromisoformat(str(r["check_out"])[:10]) < today
+        (archived if ended else pending).append(r)
+    archived.sort(key=lambda r: str(r["check_out"]), reverse=True)
+    return pending, archived
+
+
+def _reservation_rows(reservations):
+    """Lista de reservas con su estado de pago y acceso al detalle."""
+    for r in reservations:
+        ci = date.fromisoformat(str(r["check_in"])[:10])
+        co = date.fromisoformat(str(r["check_out"])[:10])
+        paid = int(r["paid"] or 0)
+        balance = max(int(r["total"]) - paid, 0)
+        pill = (
+            "ok" if r["status"] == STATUS_PAID
+            else "warn" if paid > 0
+            else ""
+        )
+
+        col1, col2 = st.columns([5, 1], vertical_alignment="center")
+
+        with col1:
+            st.markdown(
+                f"""
+                <div class="detail-box compact">
+                    <div class="row-head">
+                        <span class="row-name">{esc(r['guest'])}</span>
+                        <span class="status-pill {pill}">{esc(r['status'])}</span>
+                    </div>
+                    <div class="row-meta">
+                    {esc(r['condo'])} · {esc(r['dept_name'])} ·
+                    {ci.strftime('%d/%m/%Y')} → {co.strftime('%d/%m/%Y')}
+                    </div>
+                    <div class="row-meta">
+                    Total <b>{money(r['total'])}</b> · Pagado <b>{money(paid)}</b> ·
+                    Saldo <b>{money(balance)}</b>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+
+        with col2:
+            st.button(
+                "Abrir",
+                key=f"open_res_{r['id']}",
+                use_container_width=True,
+                on_click=set_page,
+                args=("Detalle", r["id"]),
+            )
+
+
 def page_reservas():
     page_section_header(
         "Reservas",
         "Crea, revisa y administra tus reservas de forma simple y ordenada."
     )
 
-    tab_new, tab_list = st.tabs([":material/add: Nueva reserva", "Reservas registradas"])
+    tab_new, tab_list, tab_archive = st.tabs([
+        ":material/add: Nueva reserva",
+        "Pendientes",
+        ":material/archive: Archivadas",
+    ])
 
     departments = get_departments()
 
@@ -2349,53 +2434,27 @@ def page_reservas():
                     st.rerun()
 
     with tab_list:
-        reservations = get_reservations()
+        pending, archived = split_reservations(get_reservations(), today_cl())
+        if pending:
+            _reservation_rows(pending)
+        else:
+            st.info("No hay reservas en curso ni próximas.")
 
-        if not reservations:
-            st.info("Todavía no hay reservas registradas.")
-
-        for r in reservations:
-            ci = date.fromisoformat(str(r["check_in"])[:10])
-            co = date.fromisoformat(str(r["check_out"])[:10])
-            paid = int(r["paid"] or 0)
-            balance = max(int(r["total"]) - paid, 0)
-            pill = (
-                "ok" if r["status"] == STATUS_PAID
-                else "warn" if paid > 0
-                else ""
+    with tab_archive:
+        if archived:
+            owed = [r for r in archived if int(r["total"]) > int(r["paid"] or 0)]
+            st.caption(
+                "Las reservas pasan aquí solas al día siguiente del check-out. "
+                "Conservan sus pagos y liquidaciones."
             )
-
-            col1, col2 = st.columns([5, 1], vertical_alignment="center")
-
-            with col1:
-                st.markdown(
-                    f"""
-                    <div class="detail-box compact">
-                        <div class="row-head">
-                            <span class="row-name">{esc(r['guest'])}</span>
-                            <span class="status-pill {pill}">{esc(r['status'])}</span>
-                        </div>
-                        <div class="row-meta">
-                        {esc(r['condo'])} · {esc(r['dept_name'])} ·
-                        {ci.strftime('%d/%m/%Y')} → {co.strftime('%d/%m/%Y')}
-                        </div>
-                        <div class="row-meta">
-                        Total <b>{money(r['total'])}</b> · Pagado <b>{money(paid)}</b> ·
-                        Saldo <b>{money(balance)}</b>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
+            if owed:
+                st.warning(
+                    f"{_plural(len(owed), 'reserva archivada', 'reservas archivadas')} "
+                    "con saldo por cobrar."
                 )
-
-            with col2:
-                st.button(
-                    "Abrir",
-                    key=f"open_res_{r['id']}",
-                    use_container_width=True,
-                    on_click=set_page,
-                    args=("Detalle", r["id"]),
-                )
+            _reservation_rows(archived)
+        else:
+            st.info("Todavía no hay reservas archivadas.")
 
 
 # =========================================================
@@ -2894,12 +2953,11 @@ def page_detalle():
 # CALENDARIO
 # =========================================================
 
-def _month_grid(year, month, department_id, reservations, blocks):
-    """Mes de un departamento como cuadrícula HTML, con una barra por estadía.
+ALL_CONDOS = "Todos los condominios"
 
-    Devuelve el HTML y la cantidad de noches libres. Una sola cuadrícula
-    mantiene las siete columnas también en celular.
-    """
+
+def _stay_lookup(department_id, reservations, blocks):
+    """Devuelve una función que indica qué ocupa el departamento cada noche."""
     # (inicio, fin, css, texto). Los bloqueos van primero: tienen prioridad.
     stays = [
         (b["start_date"], b["end_date"], " blocked", f"Mantención: {b['reason']}")
@@ -2912,9 +2970,90 @@ def _month_grid(year, month, department_id, reservations, blocks):
         )
         for r in reservations if r["department_id"] == department_id
     ]
+    return lambda day: next((s for s in stays if s[0] <= day < s[1]), None)
 
-    def stay_on(day):
-        return next((stay for stay in stays if stay[0] <= day < stay[1]), None)
+
+def _general_calendar(year, month, departments, reservations, blocks):
+    """Mes completo de todos los departamentos, agrupados por condominio.
+
+    Devuelve el HTML y la cantidad total de noches libres.
+    """
+    today = today_cl()
+    days = monthrange(year, month)[1]
+    dates = [date(year, month, number) for number in range(1, days + 1)]
+    items = ['<div class="tl-corner" style="grid-row:1"></div>']
+    for day in dates:
+        items.append(
+            f'<div class="tl-head{" today" if day == today else ""}" '
+            f'style="grid-row:1;grid-column:{day.day + 1}">'
+            f'<small>{"LMMJVSD"[day.weekday()]}</small>{day.day}</div>'
+        )
+
+    total_free = 0
+    row = 1
+    last_condo = None
+    for dept in sorted(departments, key=lambda d: (d["condo"], d["name"])):
+        if dept["condo"] != last_condo:
+            last_condo = dept["condo"]
+            row += 1
+            items.append(
+                f'<div class="tl-condo" style="grid-row:{row}">{esc(last_condo)}</div>'
+                f'<div class="tl-condo-fill" style="grid-row:{row};grid-column:2 / -1"></div>'
+            )
+        row += 1
+        stay_on = _stay_lookup(dept["id"], reservations, blocks)
+        nights = [stay_on(day) for day in dates]
+        free = nights.count(None)
+        total_free += free
+        items.append(
+            f'<div class="tl-name" style="grid-row:{row}">{esc(dept["name"])}'
+            f"<small>{_plural(free, 'libre')}</small></div>"
+        )
+        for day in dates:
+            weekend = " weekend" if day.weekday() >= 5 else ""
+            items.append(
+                f'<div class="tl-cell{weekend}" '
+                f'style="grid-row:{row};grid-column:{day.day + 1}"></div>'
+            )
+
+        # Cada tramo de noches seguidas de la misma estadía es una sola barra.
+        first = 0
+        while first < days:
+            stay = nights[first]
+            last = first
+            while last + 1 < days and nights[last + 1] is stay:
+                last += 1
+            if stay is not None:
+                starts = stay_on(dates[first] - timedelta(days=1)) is not stay
+                ends = stay_on(dates[last] + timedelta(days=1)) is not stay
+                title = (
+                    f"{stay[3]} · {fecha_corta_espanol(stay[0])} → "
+                    f"{fecha_corta_espanol(stay[1])}"
+                )
+                items.append(
+                    f'<div class="cal-bar{stay[2]}{" start" if starts else ""}'
+                    f'{" end" if ends else ""}" title="{esc(title)}" '
+                    f'style="grid-row:{row};grid-column:{first + 2} / {last + 3}">'
+                    f"{esc(stay[3])}</div>"
+                )
+            first = last + 1
+
+    columns = f"112px repeat({days}, minmax(0, 1fr))"
+    min_width = 112 + 25 * days
+    return (
+        '<div class="tl-wrap" tabindex="0" role="region" aria-label="Calendario general">'
+        f'<div class="tl" style="grid-template-columns:{columns};min-width:{min_width}px">{"".join(items)}</div></div>',
+        total_free,
+    )
+
+
+def _month_grid(year, month, department_id, reservations, blocks):
+    """Mes de un departamento como cuadrícula HTML, con una barra por estadía.
+
+    Devuelve el HTML y la cantidad de noches libres. Una sola cuadrícula
+    mantiene las siete columnas también en celular.
+    """
+    stay_on = _stay_lookup(department_id, reservations, blocks)
 
     today = today_cl()
     days = monthrange(year, month)[1]
@@ -2973,7 +3112,7 @@ def page_calendario():
     c0, c1, c2 = st.columns([2, 1.2, 1])
 
     with c0:
-        condo = st.selectbox("Condominio", condos, index=0)
+        condo = st.selectbox("Condominio", [ALL_CONDOS] + condos, index=0)
 
     with c1:
         month = st.selectbox(
@@ -2991,22 +3130,24 @@ def page_calendario():
             value=today_cl().year
         )
 
-    condo_depts = [d for d in departments if d["condo"] == condo]
+    show_all = condo == ALL_CONDOS
+    if not show_all:
+        condo_depts = [d for d in departments if d["condo"] == condo]
 
-    mode = st.radio(
-        "Vista",
-        ["Todos los departamentos", "Un departamento"],
-        horizontal=True
-    )
-
-    if mode == "Un departamento":
-        dept_label = st.selectbox(
-            "Departamento",
-            [d["name"] for d in condo_depts]
+        mode = st.radio(
+            "Vista",
+            ["Todos los departamentos", "Un departamento"],
+            horizontal=True
         )
-        selected_depts = [d for d in condo_depts if d["name"] == dept_label]
-    else:
-        selected_depts = condo_depts
+
+        if mode == "Un departamento":
+            dept_label = st.selectbox(
+                "Departamento",
+                [d["name"] for d in condo_depts]
+            )
+            selected_depts = [d for d in condo_depts if d["name"] == dept_label]
+        else:
+            selected_depts = condo_depts
 
     st.markdown(
         f'<div class="section-title">{_MESES[month - 1].capitalize()} de {year}</div>',
@@ -3022,14 +3163,25 @@ def page_calendario():
 
     days = monthrange(year, month)[1]
 
-    for dept in selected_depts:
-        grid, free_nights = _month_grid(year, month, dept["id"], reservations, blocks)
-        st.markdown(
-            f'<div class="section-title">{esc(dept["name"])}'
-            f'<span class="section-note">{free_nights} de {days} noches libres</span></div>'
-            f"{grid}",
-            unsafe_allow_html=True
+    if show_all:
+        grid, free_nights = _general_calendar(
+            year, month, departments, reservations, blocks
         )
+        st.caption(
+            f"{_plural(len(departments), 'departamento')} en "
+            f"{_plural(len(condos), 'condominio')} · "
+            f"{free_nights} de {days * len(departments)} noches libres."
+        )
+        st.markdown(grid, unsafe_allow_html=True)
+    else:
+        for dept in selected_depts:
+            grid, free_nights = _month_grid(year, month, dept["id"], reservations, blocks)
+            st.markdown(
+                f'<div class="section-title">{esc(dept["name"])}'
+                f'<span class="section-note">{free_nights} de {days} noches libres</span></div>'
+                f"{grid}",
+                unsafe_allow_html=True
+            )
 
     st.divider()
 
