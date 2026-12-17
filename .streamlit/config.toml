@@ -1,0 +1,17 @@
+# Tema visual de la app. No contiene credenciales (van en secrets.toml).
+[theme]
+base = "light"
+primaryColor = "#C93A7E"
+backgroundColor = "#FBF7F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#2E2130"
+borderColor = "#E8DAE2"
+linkColor = "#A92C69"
+showWidgetBorder = true
+baseRadius = "10px"
+buttonRadius = "10px"
+font = "Figtree:https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap, sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#FBF7F9"

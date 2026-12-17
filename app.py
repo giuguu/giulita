@@ -1,8 +1,11 @@
 import streamlit as st
 import altair as alt
 import pandas as pd
+import logging
 import os
+import time
 import psycopg2
+from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 from psycopg2.extras import DictCursor
 from psycopg2.pool import ThreadedConnectionPool
 import base64
@@ -34,6 +37,8 @@ from logic import (
     validate_bank_details,
 )
 
+LOGGER = logging.getLogger("arriendos")
+
 # =========================================================
 # CONFIGURACIÓN
 # =========================================================
@@ -42,26 +47,28 @@ st.set_page_config(
     page_title="Arriendos",
     page_icon="🌸",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 # La base de datos principal está en Supabase/PostgreSQL.
 
 # Paleta
-FUCHSIA = "#D9468D"
-FUCHSIA_DARK = "#B83272"
-PINK_LIGHT = "#FCE7F3"
-PINK_SOFT = "#FFF7FB"
-PINK_BORDER = "#F5C2DD"
-TEXT = "#2A2330"
-MUTED = "#766C78"
+FUCHSIA = "#C93A7E"
+FUCHSIA_DARK = "#A92C69"
+PLUM = "#4A1434"
+PINK_LIGHT = "#FBE6F0"
+PINK_SOFT = "#FBF7F9"
+LINE = "#E8DAE2"
+TEXT = "#2E2130"
+MUTED = "#6F5F6C"
 WHITE = "#FFFFFF"
-GREEN = "#16865B"
-GREEN_BG = "#EAF8F1"
-ORANGE = "#C77700"
-ORANGE_BG = "#FFF4DD"
-RED = "#C83D56"
-RED_BG = "#FDECEF"
+GREEN = "#11704B"
+GREEN_BG = "#E6F5EE"
+ORANGE = "#8F5500"
+ORANGE_BG = "#FFF1D6"
+AMBER = "#F2B544"
+RED = "#B32F49"
+RED_BG = "#FCE9ED"
 
 # Zona horaria oficial del negocio (Chile continental).
 TZ_CL = ZoneInfo("America/Santiago")
@@ -94,1081 +101,296 @@ STATUSES = (STATUS_NO_DEPOSIT, STATUS_PARTIAL, STATUS_PAID, STATUS_CANCELLED)
 st.markdown(
     f"""
     <style>
-    .stApp {{
-        background: {PINK_SOFT};
-        color: {TEXT};
+    /* ---------- Base ---------- */
+    [data-testid="stHeader"] {{ background: transparent; }}
+
+    [data-testid="stMainBlockContainer"] {{
+        max-width: 1180px;
+        padding-top: 3.5rem;
+        padding-bottom: 3rem;
     }}
 
-    [data-testid="stSidebar"] {{
-        background: {WHITE};
-        border-right: 1px solid {PINK_BORDER};
-    }}
+    h1, h2, h3, h4, h5, h6 {{ letter-spacing: -.015em; }}
 
-    [data-testid="stSidebar"] * {{
-        color: {TEXT};
-    }}
-
-    h1, h2, h3, h4, h5, h6 {{
-        color: {TEXT} !important;
-        font-weight: 700 !important;
-    }}
+    /* Streamlit resta 1rem bajo cada bloque; las tarjetas no llevan párrafos
+       y quedarían pegadas al botón siguiente. */
+    [data-testid="stMarkdownContainer"]:has(> div:last-child:not(.section-title)) {{ margin-bottom: 0; }}
 
     .main-title {{
-        font-size: 2.25rem;
+        font-size: 2rem;
         font-weight: 800;
-        color: {TEXT};
-        margin-bottom: 0.1rem;
-    }}
-
-    .subtitle {{
-        color: {MUTED};
-        font-size: 1rem;
-        margin-bottom: 1.4rem;
-    }}
-
-    .brand {{
-        font-size: 1.55rem;
-        font-weight: 800;
-        color: {FUCHSIA} !important;
-        margin-bottom: 0.15rem;
-    }}
-
-    .brand-small {{
-        color: {MUTED} !important;
-        font-size: 0.78rem;
-        margin-bottom: 1rem;
-    }}
-
-    .metric-card {{
-        background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 18px;
-        padding: 18px 20px;
-        min-height: 120px;
-        box-shadow: 0 5px 18px rgba(217,70,141,0.06);
-    }}
-
-    .metric-label {{
-        color: {MUTED};
-        font-size: 0.82rem;
-        font-weight: 600;
-        margin-bottom: 7px;
-    }}
-
-    .metric-value {{
-        color: {TEXT};
-        font-size: 1.65rem;
-        font-weight: 800;
-    }}
-
-    .metric-accent {{
-        color: {FUCHSIA};
+        letter-spacing: -.03em;
+        line-height: 1.15;
     }}
 
     .section-title {{
-        color: {TEXT} !important;
-        font-size: 1.25rem;
-        font-weight: 800;
-        margin-top: 1.4rem;
-        margin-bottom: 0.8rem;
+        font-size: 1.3rem;
+        font-weight: 700;
+        letter-spacing: -.015em;
+        line-height: 1.25;
+        margin: 1.6rem 0 .5rem;
     }}
 
-    .reservation-card {{
-        background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 18px;
-        padding: 18px;
-        margin-bottom: 10px;
-        box-shadow: 0 5px 18px rgba(217,70,141,0.06);
+    .section-note {{ color: {MUTED}; font-weight: 500; font-size: .88rem; letter-spacing: 0; margin-left: 8px; }}
+    .home-intro {{ color: {MUTED}; margin: 0 0 .25rem; }}
+    .footer-note {{ color: {MUTED}; font-size: .8rem; text-align: center; margin-top: 2.5rem; }}
+
+    /* ---------- Menú lateral ---------- */
+    [data-testid="stSidebar"] {{ border-right: 1px solid {LINE}; }}
+
+    .brand {{ font-size: 1.45rem; font-weight: 800; letter-spacing: -.02em; color: {FUCHSIA_DARK}; }}
+    .brand-small {{ color: {MUTED}; font-size: .84rem; margin-bottom: .5rem; }}
+
+    .st-key-nav_choice, .st-key-nav_choice [role="radiogroup"],
+    .st-key-nav_choice [data-testid="stRadio"] {{ width: 100%; }}
+    .st-key-nav_choice [role="radiogroup"] {{ gap: 3px; }}
+    .st-key-nav_choice [role="radiogroup"] > div {{ width: 100%; }}
+
+    .st-key-nav_choice [role="radiogroup"] label {{
+        width: 100%;
+        margin: 0;
+        padding: 9px 12px;
+        border-radius: 10px;
+        cursor: pointer;
+        transition: background .12s ease;
+    }}
+    /* Se oculta el círculo, no el input: el teclado sigue funcionando. */
+    .st-key-nav_choice [role="radiogroup"] [data-testid="stRadioOption"] > div > div:first-child:not(:has(p)) {{ display: none; }}
+    .st-key-nav_choice [role="radiogroup"] label p {{ font-size: .97rem; font-weight: 500; }}
+    .st-key-nav_choice [role="radiogroup"] label p > span[role="img"] {{
+        color: {MUTED}; font-size: 1.3rem; line-height: 1; margin-right: 8px; vertical-align: -5px !important;
+    }}
+    .st-key-nav_choice [role="radiogroup"] label:hover {{ background: {PINK_SOFT}; }}
+    .st-key-nav_choice [role="radiogroup"] label:has(input:checked) {{ background: {PINK_LIGHT}; }}
+    .st-key-nav_choice [role="radiogroup"] label:has(input:checked) p,
+    .st-key-nav_choice [role="radiogroup"] label:has(input:checked) p > span[role="img"] {{
+        color: {FUCHSIA_DARK}; font-weight: 700;
+    }}
+    .st-key-nav_choice [role="radiogroup"] label:has(input:focus-visible) {{
+        outline: 2px solid {FUCHSIA}; outline-offset: 1px;
     }}
 
-    .reservation-tag {{
-        color: {FUCHSIA_DARK};
-        background: {PINK_LIGHT};
-        border-radius: 999px;
-        padding: 5px 10px;
-        display: inline-block;
-        font-size: 0.72rem;
-        font-weight: 800;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-    }}
-
-    .reservation-name {{
-        color: {TEXT};
-        font-size: 1.08rem;
-        font-weight: 800;
-        margin-top: 10px;
-    }}
-
-    .reservation-info {{
-        color: {MUTED};
-        font-size: 0.88rem;
-        line-height: 1.55;
-    }}
-
-    /* Historial de liquidaciones: mismo lenguaje visual que Inicio. */
-    .liq-card-inner {{
-        padding: 1px 1px 3px;
-        min-height: 166px;
-    }}
-    .liq-card-tag {{
-        display: inline-block;
-        color: {FUCHSIA_DARK};
-        background: {PINK_LIGHT};
-        border-radius: 999px;
-        padding: 5px 10px;
-        font-size: .72rem;
-        font-weight: 800;
-        letter-spacing: .035em;
-        text-transform: uppercase;
-    }}
-    .liq-card-guest {{
-        color: {TEXT};
-        font-size: 1.14rem;
-        font-weight: 800;
-        line-height: 1.35;
-        margin: 12px 0 5px;
-        overflow-wrap: anywhere;
-    }}
-    .liq-card-department {{
-        color: {FUCHSIA_DARK};
-        font-weight: 750;
-        font-size: .86rem;
-        margin-bottom: 8px;
-        overflow-wrap: anywhere;
-    }}
-    .liq-card-meta {{
-        color: {MUTED};
-        font-size: .84rem;
-        line-height: 1.75;
-        overflow-wrap: anywhere;
-    }}
-    .liq-card-result {{
-        margin: 13px 0 7px;
-        padding-top: 12px;
-        border-top: 1px solid {PINK_BORDER};
-        display: flex;
-        gap: 8px;
-        justify-content: space-between;
-        align-items: center;
-        flex-wrap: wrap;
-    }}
-    .liq-card-result-label {{
-        color: {MUTED};
-        font-size: .79rem;
-        font-weight: 650;
-    }}
-    .liq-card-result-amount {{
-        color: {FUCHSIA_DARK};
-        font-size: 1.2rem;
-        font-weight: 850;
-    }}
-    /* Los contenedores guardan los botones dentro de la tarjeta. */
-    div[data-testid="stVerticalBlockBorderWrapper"]:has(.liq-card-inner) {{
-        border-color: {PINK_BORDER} !important;
-        background: {WHITE} !important;
-        border-radius: 18px !important;
-        box-shadow: 0 5px 18px rgba(217,70,141,.06);
-    }}
-
-    .reminder {{
-        background: {WHITE};
-        border-left: 5px solid {FUCHSIA};
-        border-top: 1px solid {PINK_BORDER};
-        border-right: 1px solid {PINK_BORDER};
-        border-bottom: 1px solid {PINK_BORDER};
-        border-radius: 14px;
-        padding: 13px 15px;
-        margin-bottom: 9px;
-    }}
-
-    .reminder-title {{
-        color: {TEXT};
-        font-weight: 750;
-    }}
-
-    .reminder-text {{
-        color: {MUTED};
-        font-size: 0.86rem;
-        margin-top: 3px;
-    }}
-
-    .dept-card {{
-        background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 18px;
-        padding: 18px;
-        min-height: 175px;
-        box-shadow: 0 5px 18px rgba(217,70,141,0.06);
-    }}
-
-    .building-card {{
+    /* ---------- Portada ---------- */
+    .hero {{
         position: relative;
+        display: flex;
+        min-height: 320px;
         border-radius: 22px;
         overflow: hidden;
-        min-height: 220px;
-        margin: 8px 0 10px;
-        background: linear-gradient(135deg, #d9468d 0%, #b83272 100%);
-        box-shadow: 0 8px 24px rgba(217,70,141,0.10);
+        margin-bottom: 1.25rem;
+        background: {PLUM};
     }}
-
-    .building-card img {{
+    .hero .hero-image {{
         position: absolute;
         inset: 0;
         width: 100%;
+        max-width: none;
         height: 100%;
         object-fit: cover;
+        object-position: center 72%;
+        border-radius: 0;
     }}
-
-    .building-overlay {{
-        position: absolute;
-        inset: 0;
-        background: linear-gradient(90deg, rgba(42,35,48,.78) 0%, rgba(42,35,48,.43) 56%, rgba(42,35,48,.12) 100%);
-    }}
-
-    .building-content {{
-        position: relative;
-        z-index: 2;
-        min-height: 220px;
-        padding: 28px;
-        display: flex;
-        flex-direction: column;
-        justify-content: flex-end;
-    }}
-
-    .building-kicker {{
-        color: #FFE7F3;
-        font-size: .78rem;
-        font-weight: 800;
-        text-transform: uppercase;
-        letter-spacing: .08em;
-    }}
-
-    .building-name {{
-        color: white;
-        font-size: 1.75rem;
-        font-weight: 850;
-        line-height: 1.05;
-        margin-top: 6px;
-    }}
-
-    .building-count {{
-        color: rgba(255,255,255,.92);
-        font-size: .92rem;
-        margin-top: 8px;
-    }}
-
-    .building-fallback {{
-        background: linear-gradient(135deg, #d9468d 0%, #b83272 60%, #8f285d 100%);
-    }}
-
-    .departments-inside {{
-        background: rgba(255,255,255,.60);
-        border-radius: 18px;
-        padding: 6px 0 2px;
-        margin-bottom: 12px;
-    }}
-
-    .search-result-card {{
-        background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 18px;
-        padding: 17px;
-        min-height: 150px;
-        box-shadow: 0 5px 18px rgba(217,70,141,0.05);
-        margin-bottom: 10px;
-    }}
-
-    .search-result-building {{
-        color: {FUCHSIA_DARK};
-        font-size: .78rem;
-        font-weight: 800;
-        text-transform: uppercase;
-        letter-spacing: .04em;
-    }}
-
-    .search-result-name {{
-        color: {TEXT};
-        font-size: 1.08rem;
-        font-weight: 850;
-        margin: 4px 0 9px;
-    }}
-
-    .dept-name {{
-        color: {TEXT};
-        font-size: 1.08rem;
-        font-weight: 800;
-    }}
-
-    .dept-condo {{
-        color: {FUCHSIA_DARK};
-        font-size: 0.82rem;
-        font-weight: 700;
-        margin: 4px 0 12px;
-    }}
-
-    .detail-box {{
-        background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 18px;
-        padding: 20px;
-        box-shadow: 0 5px 18px rgba(217,70,141,0.05);
-        margin-bottom: 14px;
-    }}
-
-    .detail-label {{
-        color: {MUTED};
-        font-size: 0.78rem;
-        font-weight: 600;
-    }}
-
-    .detail-value {{
-        color: {TEXT};
-        font-size: 1rem;
-        font-weight: 750;
-    }}
-
-    .reservation-heading {{
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
-        margin: 2px 0 18px;
-    }}
-
-    .reservation-heading-guest {{
-        color: {TEXT};
-        font-size: 1rem;
-        font-weight: 700;
-    }}
-
-    .reservation-heading-place {{
-        display: inline-flex;
-        align-items: center;
-        background: {PINK_LIGHT};
-        color: {FUCHSIA_DARK};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 999px;
-        padding: 6px 11px;
-        font-size: .82rem;
-        font-weight: 750;
-    }}
-
-    .danger-zone {{
-        margin-top: 18px;
-        padding-top: 14px;
-        border-top: 1px solid {PINK_BORDER};
-    }}
-
-    .availability-free {{
-        color: {GREEN};
-        background: {GREEN_BG};
-        border-radius: 10px;
-        padding: 8px 12px;
-        font-weight: 750;
-    }}
-
-    .availability-busy {{
-        color: {RED};
-        background: {RED_BG};
-        border-radius: 10px;
-        padding: 8px 12px;
-        font-weight: 750;
-    }}
-
-    .availability-blocked {{
-        color: {ORANGE};
-        background: {ORANGE_BG};
-        border-radius: 10px;
-        padding: 8px 12px;
-        font-weight: 750;
-    }}
-
-    .calendar-day {{
-        background: {WHITE};
-        border: 1px solid #EEE6EC;
-        border-radius: 10px;
-        min-height: 65px;
-        padding: 8px;
-        margin: 2px;
-    }}
-
-    .calendar-day.busy {{
-        background: {PINK_LIGHT};
-        border-color: {PINK_BORDER};
-    }}
-
-    .calendar-day.blocked {{
-        background: {ORANGE_BG};
-        border-color: #F3D9A6;
-    }}
-
-    .calendar-day-number {{
-        font-weight: 800;
-        color: {TEXT};
-    }}
-
-    .calendar-day-label {{
-        color: {MUTED};
-        font-size: 0.7rem;
-        margin-top: 4px;
-    }}
-
-    div.stButton > button {{
-        border-radius: 10px;
-        border: 1px solid {PINK_BORDER};
-        background: {WHITE};
-        color: {FUCHSIA_DARK};
-        font-weight: 700;
-        min-height: 40px;
-    }}
-
-    div.stButton > button:hover {{
-        border-color: {FUCHSIA};
-        color: {FUCHSIA_DARK};
-        background: {PINK_LIGHT};
-    }}
-
-    div.stButton > button[kind="primary"] {{
-        background: {FUCHSIA};
-        border-color: {FUCHSIA};
-        color: white;
-    }}
-
-    div.stButton > button[kind="primary"]:hover {{
-        background: {FUCHSIA_DARK};
-        border-color: {FUCHSIA_DARK};
-        color: white;
-    }}
-
-    /* =========================
-       CONTROLES DE FORMULARIO
-       ========================= */
-
-    /* Las etiquetas no deben desaparecer con el tema oscuro del navegador/Streamlit. */
-    [data-testid="stWidgetLabel"],
-    [data-testid="stWidgetLabel"] *,
-    [data-testid="stWidgetLabel"] p,
-    [data-testid="stWidgetLabel"] label {{
-        color: {TEXT} !important;
-        opacity: 1 !important;
-        visibility: visible !important;
-    }}
-
-    [data-testid="stTextInput"] input,
-    [data-testid="stNumberInput"] input,
-    [data-testid="stDateInput"] input,
-    [data-testid="stTimeInput"] input {{
-        background: {WHITE} !important;
-        background-color: {WHITE} !important;
-        color: {TEXT} !important;
-        -webkit-text-fill-color: {TEXT} !important;
-        border: 1px solid {PINK_BORDER} !important;
-        border-radius: 10px !important;
-        color-scheme: light !important;
-    }}
-
-    [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
-    [data-testid="stSelectbox"] [data-baseweb="select"] > div,
-    [data-testid="stMultiSelect"] [data-baseweb="select"] > div {{
-        background: {WHITE} !important;
-        background-color: {WHITE} !important;
-        color: {TEXT} !important;
-        border: 1px solid {PINK_BORDER} !important;
-        border-radius: 10px !important;
-        box-shadow: none !important;
-        color-scheme: light !important;
-    }}
-
-    [data-testid="stSelectbox"] div[data-baseweb="select"] *,
-    [data-testid="stMultiSelect"] [data-baseweb="select"] * {{
-        color: {TEXT} !important;
-        -webkit-text-fill-color: {TEXT} !important;
-    }}
-
-    /* El menú desplegable también queda claro y legible. */
-    [role="listbox"],
-    [role="option"] {{
-        background: {WHITE} !important;
-        color: {TEXT} !important;
-    }}
-
-    [role="option"] * {{
-        color: {TEXT} !important;
-    }}
-
-    /* Radio / Vista del calendario */
-    [data-testid="stRadio"] label,
-    [data-testid="stRadio"] label *,
-    [data-testid="stRadio"] p {{
-        color: {TEXT} !important;
-        opacity: 1 !important;
-    }}
-
-    /* Slider */
-    [data-testid="stSlider"] [data-testid="stWidgetLabel"] *,
-    [data-testid="stSlider"] p {{
-        color: {TEXT} !important;
-    }}
-
-    /* Evita que el tema del sistema convierta los controles en negros. */
-    [data-testid="stTextInput"],
-    [data-testid="stNumberInput"],
-    [data-testid="stDateInput"],
-    [data-testid="stTimeInput"],
-    [data-testid="stSelectbox"] {{
-        color-scheme: light !important;
-    }}
-
-    /* Calendario: evita que los textos se corten en pantallas angostas. */
-    .calendar-day {{
-        background: {WHITE};
-        border: 1px solid #EEE6EC;
-        border-radius: 10px;
-        min-height: 62px;
-        padding: 7px 5px;
-        margin: 1px;
-        overflow: hidden;
-    }}
-
-    .calendar-day.busy {{
-        background: {PINK_LIGHT};
-        border-color: {PINK_BORDER};
-    }}
-
-    .calendar-day.blocked {{
-        background: {ORANGE_BG};
-        border-color: #F3D9A6;
-    }}
-
-    .calendar-day-number {{
-        font-weight: 800;
-        color: {TEXT};
-        font-size: .9rem;
-    }}
-
-    .calendar-status {{
-        font-size: .68rem;
-        font-weight: 700;
-        margin-top: 5px;
-        white-space: nowrap;
-    }}
-
-    .calendar-status.free {{ color: {GREEN}; }}
-    .calendar-status.busy {{ color: {RED}; }}
-    .calendar-status.blocked {{ color: {ORANGE}; }}
-
-    @media (max-width: 768px) {{
-        .main-title {{ font-size: 1.8rem; }}
-        .subtitle {{ font-size: .9rem; }}
-        .calendar-day {{ min-height: 54px; padding: 6px 3px; }}
-        .calendar-status {{ font-size: .6rem; }}
-        .calendar-day-number {{ font-size: .8rem; }}
-        .owner-bank {{ grid-template-columns: 1fr; gap: 7px; }}
-    }}
-
-    .payment-status {{
-        background: {PINK_LIGHT};
-        color: {FUCHSIA_DARK};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 10px;
-        padding: 9px 12px;
-        font-size: .82rem;
-        margin: 4px 0 10px;
-    }}
-
-    .payment-history-title {{
-        color: {TEXT};
-        font-weight: 800;
-        margin: 12px 0 7px;
-    }}
-
-    .payment-row {{
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        background: {WHITE};
-        border: 1px solid #EEE6EC;
-        border-radius: 10px;
-        padding: 8px 11px;
-        margin-bottom: 6px;
-        color: {MUTED};
-        font-size: .82rem;
-    }}
-
-    .payment-row strong {{
-        color: {TEXT};
-        margin-left: auto;
-    }}
-
-    @media (max-width: 768px) {{
-        .payment-row {{
-            flex-wrap: wrap;
-        }}
-    }}
-
-    .payment-summary {{
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-        gap: 12px;
-        margin: 0 0 10px 0;
-    }}
-
-    .payment-card {{
-        background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 14px;
-        padding: 12px 14px;
-        min-height: 76px;
-    }}
-
-    .payment-card-label {{
-        color: {FUCHSIA_DARK};
-        font-size: .76rem;
-        font-weight: 800;
-        margin-bottom: 4px;
-    }}
-
-    .payment-card-value {{
-        color: {TEXT};
-        font-size: 1.25rem;
-        line-height: 1.15;
-        font-weight: 800;
-    }}
-
-    .detail-box.compact {{
-        margin-bottom: 0;
-    }}
-
-    .payment-section {{
-        margin-top: .8rem;
-    }}
-
-    @media (max-width: 768px) {{
-        .payment-summary {{
-            grid-template-columns: 1fr;
-            gap: 8px;
-        }}
-        .payment-card {{
-            min-height: 64px;
-        }}
-        .payment-card-value {{
-            font-size: 1.15rem;
-        }}
-    }}
-
-    .hero {{
-        position: relative;
-        min-height: 390px;
-        border-radius: 28px;
-        overflow: hidden;
-        margin: 0 0 2rem 0;
-        background: linear-gradient(135deg, #d9468d, #b83272);
-        box-shadow: 0 12px 35px rgba(184,50,114,0.14);
-    }}
-
-    .hero-image {{
-        position: absolute !important;
-        top: 0 !important;
-        right: 0 !important;
-        bottom: 0 !important;
-        left: 0 !important;
-        width: 100% !important;
-        max-width: none !important;
-        min-width: 100% !important;
-        height: 100% !important;
-        min-height: 100% !important;
-        object-fit: cover !important;
-        object-position: center center !important;
-        display: block !important;
-        margin: 0 !important;
-        padding: 0 !important;
-    }}
-
     .hero-overlay {{
         position: absolute;
         inset: 0;
-        background: linear-gradient(90deg, rgba(36,18,31,.76) 0%, rgba(36,18,31,.48) 48%, rgba(36,18,31,.18) 100%);
-        z-index: 1;
+        background: linear-gradient(90deg, rgba(74,20,52,.88) 0%, rgba(74,20,52,.62) 42%, rgba(74,20,52,0) 82%);
     }}
-
-    /* Encabezado visual para cada sección principal */
-    .page-hero {{
-        min-height: 245px;
-        margin-bottom: 1.5rem;
-    }}
-
-    .page-hero .hero-content {{
-        min-height: 245px;
-        padding: 32px 38px;
-    }}
-
-    .page-hero .hero-title {{
-        font-size: clamp(2rem, 4vw, 3.35rem);
-    }}
-
-    .page-hero .hero-text {{
-        max-width: 760px;
-        margin-top: 9px;
-    }}
-
-    @media (max-width: 768px) {{
-        .page-hero {{
-            min-height: 220px;
-            border-radius: 22px;
-        }}
-        .page-hero .hero-content {{
-            min-height: 220px;
-            padding: 24px 22px;
-        }}
-    }}
-
-    .hero-no-image {{
-        background: linear-gradient(135deg, #d9468d 0%, #b83272 55%, #8f285d 100%);
-    }}
-
     .hero-content {{
         position: relative;
-        z-index: 2;
-        min-height: 390px;
         display: flex;
         flex-direction: column;
         justify-content: flex-end;
-        padding: 42px;
+        align-items: flex-start;
+        padding: 34px 38px;
     }}
-
-    .hero-kicker {{
-        color: #ffd9eb;
-        font-size: .82rem;
+    .hero .hero-title {{
+        color: {WHITE};
+        font-size: clamp(2.2rem, 4.6vw, 3.5rem);
         font-weight: 800;
-        letter-spacing: .14em;
-        text-transform: uppercase;
-        margin-bottom: 10px;
-    }}
-
-    .hero-title {{
-        color: #ffffff !important;
-        font-size: clamp(2.2rem, 5vw, 4.4rem);
-        line-height: 1.02;
-        font-weight: 850;
+        line-height: 1.04;
+        letter-spacing: -.035em;
         margin: 0;
-        letter-spacing: -.04em;
+        padding: 0;
     }}
+    .hero-text {{ color: #FFF1F7; font-size: 1.03rem; line-height: 1.5; max-width: 46ch; margin-top: 10px; }}
+    .hero-date {{ color: {WHITE}; font-size: .92rem; font-weight: 600; margin-bottom: 12px; }}
+    .page-hero {{ min-height: 148px; border-radius: 18px; }}
+    .page-hero .hero-image {{ object-position: center 88%; }}
+    .page-hero .hero-content {{ padding: 24px 30px; }}
+    .page-hero .hero-title {{ font-size: clamp(1.75rem, 3.2vw, 2.4rem); }}
+    .page-hero .hero-text {{ margin-top: 5px; font-size: .97rem; max-width: 60ch; }}
 
-    .hero-text {{
-        color: #fff7fb;
-        font-size: 1.05rem;
-        max-width: 650px;
-        margin-top: 14px;
-        line-height: 1.6;
-    }}
-
-    .hero-date {{
-        display: inline-block;
-        width: fit-content;
-        margin-top: 18px;
-        color: #ffffff;
-        background: rgba(255,255,255,.16);
-        border: 1px solid rgba(255,255,255,.28);
-        border-radius: 999px;
-        padding: 8px 13px;
-        font-size: .85rem;
-        font-weight: 700;
-        backdrop-filter: blur(5px);
-    }}
-
-    .home-intro {{
-        color: #766C78;
-        font-size: .95rem;
-        margin: 0 0 1.2rem 0;
-    }}
-
-    @media (max-width: 768px) {{
-        .hero {{
-            min-height: 330px;
-            border-radius: 22px;
-            margin-top: .3rem;
-        }}
-        .hero-content {{
-            min-height: 330px;
-            padding: 26px 22px;
-        }}
-        .hero-title {{
-            font-size: 2.35rem;
-        }}
-        .hero-text {{
-            font-size: .94rem;
-        }}
-    }}
-
-    .footer-note {{
-        color: {MUTED};
-        font-size: 0.78rem;
-        text-align: center;
-        margin-top: 2rem;
-    }}
-
-    /* ---------- Ajustes visuales modernos ---------- */
-    html, body, [class*="css"], .stApp {{
-        font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-    }}
-
-    .metric-card, .payment-card, .detail-box, .reservation-card {{
-        transition: transform .16s ease, box-shadow .16s ease;
-    }}
-
-    .metric-card:hover, .payment-card:hover, .reservation-card:hover {{
-        transform: translateY(-2px);
-        box-shadow: 0 10px 26px rgba(217,70,141,0.10);
-    }}
-
-    .payment-card {{
-        background: linear-gradient(180deg, {WHITE} 0%, {PINK_SOFT} 100%);
-    }}
-
-    .section-title {{
-        border-left: 4px solid {FUCHSIA};
-        padding-left: 10px;
-        line-height: 1.25;
-    }}
-
-    div[data-testid="stButton"] > button {{
-        border-radius: 11px;
-        font-weight: 650;
-        transition: transform .12s ease, box-shadow .12s ease, background .12s ease;
-    }}
-
-    div[data-testid="stButton"] > button:hover {{
-        transform: translateY(-1px);
-        box-shadow: 0 6px 16px rgba(217,70,141,.16);
-    }}
-
-    div[data-testid="stTextInput"] input,
-    div[data-testid="stNumberInput"] input,
-    div[data-testid="stDateInput"] input,
-    textarea {{
-        border-radius: 10px !important;
-    }}
-
-    div[data-testid="stTextInput"] input:focus,
-    div[data-testid="stNumberInput"] input:focus,
-    div[data-testid="stDateInput"] input:focus,
-    textarea:focus {{
-        border-color: {FUCHSIA} !important;
-        box-shadow: 0 0 0 3px rgba(217,70,141,.14) !important;
-    }}
-
-    [data-testid="stSidebar"] .stRadio label {{
-        border-radius: 10px;
-        padding: 4px 8px;
-        transition: background .12s ease;
-    }}
-
-    [data-testid="stSidebar"] .stRadio label:hover {{
-        background: {PINK_LIGHT};
-    }}
-
-    .payment-row.voided {{
-        opacity: .6;
-        text-decoration: line-through;
-    }}
-
-    .status-pill {{
-        display: inline-block;
-        border-radius: 999px;
-        padding: 4px 10px;
-        font-size: .76rem;
-        font-weight: 800;
-        background: {PINK_LIGHT};
-        color: {FUCHSIA_DARK};
-        border: 1px solid {PINK_BORDER};
-    }}
-
-    .status-pill.ok {{
-        background: {GREEN_BG};
-        color: {GREEN};
-        border-color: #BDE8D5;
-    }}
-
-    .status-pill.warn {{
-        background: {ORANGE_BG};
-        color: {ORANGE};
-        border-color: #F3D9A6;
-    }}
-
-    .status-pill.danger {{
-        background: {RED_BG};
-        color: {RED};
-        border-color: #F3C4CD;
-    }}
-
-    .owner-card {{
+    /* ---------- Superficies ---------- */
+    .metric-card, .payment-card, .detail-box, .owner-card, .dept-card,
+    .search-result-card, .reminder, .payment-row, .cal, .report-table-wrap {{
         background: {WHITE};
-        border: 1px solid {PINK_BORDER};
-        border-radius: 16px;
-        padding: 16px 18px;
-        margin-bottom: 10px;
+        border: 1px solid {LINE};
+        border-radius: 14px;
     }}
+    [class*="st-key-card_"] {{ background: {WHITE}; }}
+    [data-testid="stExpander"] details {{ background: {WHITE}; }}
 
-    .owner-bank {{
+    /* ---------- Cifras ---------- */
+    .metric-grid {{
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-        gap: 8px 18px;
-        margin-top: 12px;
-        padding-top: 12px;
-        border-top: 1px solid {PINK_BORDER};
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px;
+        margin-bottom: .5rem;
     }}
-
-    .owner-bank-label {{
-        color: {MUTED};
-        font-size: .72rem;
+    .metric-card {{ padding: 16px 18px; }}
+    .metric-label, .payment-card-label, .detail-label, .owner-bank-label {{
+        color: {MUTED}; font-size: .84rem; font-weight: 500;
+    }}
+    .metric-value {{
+        font-size: 1.7rem;
         font-weight: 700;
-        letter-spacing: .04em;
-        text-transform: uppercase;
-    }}
-
-    .owner-bank-value {{
-        color: {TEXT};
-        font-size: .9rem;
-        font-weight: 650;
+        letter-spacing: -.025em;
+        line-height: 1.2;
+        margin-top: 3px;
+        font-variant-numeric: tabular-nums;
         overflow-wrap: anywhere;
     }}
+    .metric-card:has(.metric-accent) {{ background: {FUCHSIA_DARK}; border-color: {FUCHSIA_DARK}; }}
+    .metric-card:has(.metric-accent) .metric-label {{ color: #FFE3F0; }}
+    .metric-accent {{ color: {WHITE}; }}
 
-    .owner-bank-empty {{
-        color: {MUTED};
-        font-size: .84rem;
-        margin-top: 10px;
-        padding-top: 10px;
-        border-top: 1px solid {PINK_BORDER};
+    .payment-summary {{
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+        gap: 10px;
+        margin-bottom: 10px;
+    }}
+    .payment-card {{ padding: 12px 15px; }}
+    .payment-card-value {{
+        font-size: 1.22rem; font-weight: 700; letter-spacing: -.015em;
+        margin-top: 2px; font-variant-numeric: tabular-nums;
     }}
 
-    /* Botones de tipo de cuenta: selección visual en tonos rosados. */
-    [class*="st-key-owner_"][class*="account_type"] [data-testid="stButtonGroup"] button {{
-        border: 1px solid {PINK_BORDER} !important;
-        background: {PINK_LIGHT} !important;
-        color: {FUCHSIA_DARK} !important;
-        border-radius: 999px !important;
-        font-weight: 650 !important;
-        box-shadow: none !important;
-        transition: background .12s ease, border-color .12s ease, color .12s ease;
-    }}
-
-    [class*="st-key-owner_"][class*="account_type"] [data-testid="stButtonGroup"] button * {{
-        color: inherit !important;
-    }}
-
-    [class*="st-key-owner_"][class*="account_type"] [data-testid="stButtonGroup"] button:hover {{
-        border-color: {FUCHSIA} !important;
-        background: {PINK_BORDER} !important;
-        color: {FUCHSIA_DARK} !important;
-    }}
-
-    [class*="st-key-owner_"][class*="account_type"] [data-testid="stButtonGroup"] button[data-selected="true"],
-    [class*="st-key-owner_"][class*="account_type"] [data-testid="stButtonGroup"] button[aria-checked="true"],
-    [class*="st-key-owner_"][class*="account_type"] [data-testid="stButtonGroup"] button[aria-pressed="true"] {{
-        border-color: {FUCHSIA_DARK} !important;
-        background: {FUCHSIA} !important;
-        color: {WHITE} !important;
-        box-shadow: 0 4px 12px rgba(217,70,141,.24) !important;
-    }}
-
-    /* Selector de banco: bordes y foco en la misma paleta rosada. */
-    [class*="st-key-owner_"][class*="bank"] [data-baseweb="select"] > div {{
-        border-color: {PINK_BORDER} !important;
-        background: {WHITE} !important;
-    }}
-
-    [class*="st-key-owner_"][class*="bank"] [data-baseweb="select"] > div:focus-within {{
-        border-color: {FUCHSIA} !important;
-        box-shadow: 0 0 0 3px rgba(217,70,141,.14) !important;
-    }}
-
-    /* Botones de guardado de propietarios. */
-    [class*="st-key-owner_new_submit"] button,
-    [class*="st-key-owner_edit_submit"] button {{
-        background: linear-gradient(135deg, {FUCHSIA} 0%, {FUCHSIA_DARK} 100%) !important;
-        border: 1px solid {FUCHSIA_DARK} !important;
-        color: {WHITE} !important;
-        font-weight: 700 !important;
-    }}
-
-    [class*="st-key-owner_new_submit"] button:hover,
-    [class*="st-key-owner_edit_submit"] button:hover {{
-        background: {FUCHSIA_DARK} !important;
-        border-color: {FUCHSIA_DARK} !important;
-        color: {WHITE} !important;
-        box-shadow: 0 6px 16px rgba(217,70,141,.24) !important;
-    }}
-
-    [class*="st-key-owner_new_submit"] button *,
-    [class*="st-key-owner_edit_submit"] button * {{
-        color: {WHITE} !important;
-    }}
-
-    /* Botón para copiar los datos bancarios de cada propietario. */
-    [class*="st-key-owner_copy_"] button {{
-        border: 1px solid {PINK_BORDER} !important;
-        background: {PINK_SOFT} !important;
-        color: {FUCHSIA_DARK} !important;
-        border-radius: 999px !important;
-        font-weight: 650 !important;
-        padding: 4px 12px !important;
-        min-height: 34px !important;
-    }}
-
-    [class*="st-key-owner_copy_"] button:hover {{
-        border-color: {FUCHSIA} !important;
-        background: {PINK_LIGHT} !important;
-        color: {FUCHSIA_DARK} !important;
-        box-shadow: 0 4px 12px rgba(217,70,141,.14) !important;
-    }}
-
-    [class*="st-key-owner_copy_"] button * {{
-        color: inherit !important;
-    }}
-
-    .report-table-wrap {{
-        overflow-x: auto;
-        border: 1px solid {PINK_BORDER};
-        border-radius: 14px;
-        margin: 6px 0 14px;
-        background: {WHITE};
-    }}
-
-    .report-table {{
-        width: 100%;
-        border-collapse: collapse;
-        font-size: .9rem;
-    }}
-
-    .report-table thead th {{
-        background: linear-gradient(135deg, {FUCHSIA} 0%, {FUCHSIA_DARK} 100%);
-        color: {WHITE};
-        font-weight: 700;
-        text-align: left;
-        padding: 10px 14px;
+    /* ---------- Tarjetas de reservas y liquidaciones ---------- */
+    .reservation-tag, .liq-card-tag, .status-pill {{
+        display: inline-block;
+        align-self: flex-start;
         white-space: nowrap;
-    }}
-
-    .report-table tbody td {{
-        padding: 9px 14px;
-        border-top: 1px solid {PINK_BORDER};
-        color: {TEXT};
-        white-space: nowrap;
-    }}
-
-    .report-table tbody tr:nth-child(even) {{
-        background: {PINK_SOFT};
-    }}
-
-    .report-table tbody tr:hover {{
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: .8rem;
+        font-weight: 600;
+        color: {FUCHSIA_DARK};
         background: {PINK_LIGHT};
     }}
+    .reservation-tag.now, .status-pill.ok {{ color: {GREEN}; background: {GREEN_BG}; }}
+    .status-pill.warn {{ color: {ORANGE}; background: {ORANGE_BG}; }}
+    .status-pill.danger {{ color: {RED}; background: {RED_BG}; }}
 
-    .report-table tbody tr:last-child td {{
-        border-bottom: none;
+    .reservation-name, .liq-card-guest {{
+        font-size: 1.13rem; font-weight: 700; line-height: 1.3;
+        margin-top: 11px; overflow-wrap: anywhere;
     }}
+    .reservation-info, .liq-card-meta {{ color: {MUTED}; font-size: .92rem; line-height: 1.6; overflow-wrap: anywhere; }}
+    .reservation-dates {{ color: {TEXT}; font-weight: 600; }}
+    .liq-card-department {{ color: {FUCHSIA_DARK}; font-weight: 600; font-size: .92rem; margin: 2px 0 6px; }}
+    .liq-card-result {{
+        display: flex; flex-wrap: wrap; gap: 8px;
+        justify-content: space-between; align-items: baseline;
+        margin-top: 12px; padding-top: 12px; border-top: 1px solid {LINE};
+    }}
+    .liq-card-result-label {{ color: {MUTED}; font-size: .86rem; }}
+    .liq-card-result-amount {{ font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }}
+
+    .reservation-heading {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }}
+    .reservation-heading-guest {{ font-size: 1.1rem; font-weight: 700; }}
+    .reservation-heading-place {{ color: {MUTED}; }}
+
+    .detail-box {{ padding: 18px 20px; }}
+    .detail-value {{ font-weight: 600; }}
+    .row-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }}
+    .row-name {{ font-size: 1.05rem; font-weight: 700; }}
+    .row-meta {{ color: {MUTED}; font-size: .92rem; margin-top: 3px; }}
+    .row-meta b {{ color: {TEXT}; font-weight: 600; font-variant-numeric: tabular-nums; }}
+
+    .reminder {{ display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; padding: 13px 16px; }}
+    .reminder-title {{ font-weight: 700; color: {FUCHSIA_DARK}; }}
+    .reminder-text {{ color: {TEXT}; font-size: .95rem; }}
+
+    .payment-history-title {{ font-weight: 700; margin: 12px 0 4px; }}
+    .payment-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 10px 14px; color: {MUTED}; font-size: .92rem; }}
+    .payment-row strong {{ color: {TEXT}; margin-left: auto; font-variant-numeric: tabular-nums; }}
+    .payment-row.voided {{ opacity: .65; text-decoration: line-through; }}
+    .danger-zone {{ margin-top: 14px; border-top: 1px solid {LINE}; }}
+
+    /* ---------- Calendario ---------- */
+    .legend {{ display: flex; flex-wrap: wrap; gap: 6px 18px; color: {MUTED}; font-size: .9rem; }}
+    .legend span::before {{
+        content: ""; display: inline-block; width: 18px; height: 10px;
+        border-radius: 3px; margin-right: 7px;
+        background: {WHITE}; border: 1px solid #CDB9C4;
+    }}
+    .legend .busy::before {{ background: {FUCHSIA}; border-color: {FUCHSIA}; }}
+    .legend .blocked::before {{ background: {AMBER}; border-color: {AMBER}; }}
+
+    .cal {{ display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); overflow: hidden; }}
+    .cal-head {{ padding: 9px 10px; font-size: .84rem; font-weight: 600; color: {MUTED}; background: {PINK_SOFT}; }}
+    .cal-day {{ min-height: 74px; padding: 7px 0 8px; border-top: 1px solid {LINE}; display: flex; flex-direction: column; justify-content: space-between; min-width: 0; }}
+    .cal-day.out {{ background: {PINK_SOFT}; }}
+    .cal-num {{ align-self: flex-start; margin-left: 6px; min-width: 26px; height: 26px; line-height: 26px; text-align: center; font-size: .92rem; font-weight: 600; border-radius: 999px; font-variant-numeric: tabular-nums; }}
+    .cal-day.past .cal-num {{ color: #8A7886; }}
+    .cal-num.today {{ background: {TEXT}; color: {WHITE}; }}
+    .cal-bar {{ height: 24px; line-height: 24px; padding: 0 8px; font-size: .8rem; font-weight: 600; color: {WHITE}; background: {FUCHSIA}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+    .cal-bar.blocked {{ background: {AMBER}; color: #3D2800; }}
+    .cal-bar.start {{ margin-left: 5px; border-top-left-radius: 7px; border-bottom-left-radius: 7px; }}
+    .cal-bar.end {{ margin-right: 5px; border-top-right-radius: 7px; border-bottom-right-radius: 7px; }}
+
+    /* ---------- Departamentos ---------- */
+    .building-card {{ position: relative; display: flex; min-height: 150px; border-radius: 12px; overflow: hidden; background: {PLUM}; }}
+    .building-card img {{ position: absolute; inset: 0; width: 100%; max-width: none; height: 100%; object-fit: cover; border-radius: 0; }}
+    .building-overlay {{ position: absolute; inset: 0; background: linear-gradient(90deg, rgba(46,20,38,.84) 0%, rgba(46,20,38,.5) 45%, rgba(46,20,38,0) 85%); }}
+    .building-content {{ position: relative; display: flex; flex-direction: column; justify-content: flex-end; padding: 18px 22px; }}
+    .building-name {{ color: {WHITE}; font-size: 1.5rem; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; }}
+    .building-count {{ color: #FFF1F7; font-size: .94rem; margin-top: 3px; }}
+
+    .dept-card, .search-result-card {{ padding: 15px 17px; }}
+    .dept-name, .search-result-name {{ font-size: 1.1rem; font-weight: 700; }}
+    .dept-condo, .search-result-building {{ color: {MUTED}; font-size: .9rem; }}
+    .facts {{ margin-top: 9px; font-size: .92rem; }}
+    .facts > div {{ display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid {LINE}; }}
+    .facts span {{ color: {MUTED}; }}
+    .facts b {{ font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }}
+
+    /* ---------- Propietarios ---------- */
+    .owner-card {{ padding: 17px 20px; }}
+    .owner-bank {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 18px; margin-top: 12px; padding-top: 12px; border-top: 1px solid {LINE}; }}
+    .owner-bank-value {{ font-weight: 600; font-size: .95rem; overflow-wrap: anywhere; }}
+    .owner-bank-empty {{ color: {MUTED}; font-size: .9rem; margin-top: 12px; padding-top: 12px; border-top: 1px solid {LINE}; }}
+
+    /* ---------- Tablas ---------- */
+    .report-table-wrap {{ overflow-x: auto; margin: 4px 0 12px; }}
+    .report-table-wrap .report-table {{ width: 100%; border-collapse: collapse; font-size: .94rem; margin: 0; font-variant-numeric: tabular-nums; }}
+    .report-table thead th, .report-table tbody td {{ border: 0; padding: 11px 16px; white-space: nowrap; }}
+    .report-table thead th {{ color: {MUTED}; background: {PINK_SOFT}; font-weight: 600; font-size: .87rem; }}
+    .report-table tbody td {{ border-top: 1px solid {LINE}; }}
+    .report-table tbody tr:hover {{ background: {PINK_SOFT}; }}
+
+    /* ---------- Celular ---------- */
+    @media (max-width: 768px) {{
+        [data-testid="stMainBlockContainer"] {{ padding-top: 3.25rem; }}
+        .metric-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+        .metric-card {{ padding: 13px 14px; }}
+        .metric-value {{ font-size: 1.35rem; }}
+        .payment-summary, .owner-bank {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+        .hero {{ min-height: 300px; border-radius: 18px; }}
+        .hero-content {{ padding: 24px 22px; }}
+        .hero-overlay {{ background: linear-gradient(0deg, rgba(74,20,52,.9) 0%, rgba(74,20,52,.55) 60%, rgba(74,20,52,.1) 100%); }}
+        .page-hero {{ min-height: 132px; border-radius: 16px; }}
+        .page-hero .hero-content {{ padding: 18px 20px; }}
+        .cal-head {{ padding: 8px 0; text-align: center; font-size: .78rem; }}
+        .cal-day {{ min-height: 58px; padding: 4px 0 6px; }}
+        .cal-num {{ margin-left: 2px; }}
+        .cal-bar {{ height: 18px; line-height: 18px; font-size: .68rem; padding: 0 4px; text-overflow: clip; }}
+        .cal-bar.start {{ margin-left: 2px; }}
+        .cal-bar.end {{ margin-right: 2px; }}
+    }}
+
+    @media (prefers-reduced-motion: reduce) {{ * {{ transition: none !important; }} }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -1231,7 +453,7 @@ class PgCursor:
 @st.cache_resource
 def _connection_pool():
     """Reutiliza conexiones a Supabase para evitar reconectar en cada rerun."""
-    return ThreadedConnectionPool(
+    pool = ThreadedConnectionPool(
         minconn=1,
         maxconn=10,
         dsn=_database_url(),
@@ -1241,30 +463,108 @@ def _connection_pool():
         # El pooler puede heredar una sesión de solo lectura si otra herramienta
         # hizo SET default_transaction_read_only. La app necesita escritura.
         options="-c default_transaction_read_only=off -c statement_timeout=30000",
+        # Detecta en segundos las conexiones que la red descartó en silencio.
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
+        tcp_user_timeout=10000,
     )
+    # Momento en que cada conexión volvió al pool, según id(conexión).
+    pool.last_used = {}
+    return pool
+
+
+# Una conexión con más segundos de inactividad se comprueba antes de usarla.
+POOL_IDLE_CHECK_SECONDS = 20
+
+
+def _is_connection_error(exc):
+    """Distingue un fallo de conexión o del pooler de un error de la consulta."""
+    # psycopg2 usa DatabaseError a secas cuando no reconoce un código SQL.
+    if type(exc) is psycopg2.DatabaseError:
+        return True
+    code = getattr(exc, "pgcode", None)
+    if code:
+        return code.startswith("08") or code in {"57P01", "57P02", "57P03"}
+    return type(exc) in (psycopg2.OperationalError, psycopg2.InterfaceError)
 
 
 class PgConnection:
     def __init__(self):
         self._pool = _connection_pool()
-        self._conn = self._pool.getconn()
-        self._released = False
+        self._conn = None
+        self._released = True
+        self._broken = False
+        self._acquire()
 
-        # Si Supabase cerró una conexión inactiva, la reemplazamos.
-        if self._conn.closed:
-            try:
-                self._pool.putconn(self._conn, close=True)
-            except Exception:
-                pass
+    def _acquire(self):
+        """Toma una conexión viva; descarta las que Supabase ya cerró."""
+        while True:
             self._conn = self._pool.getconn()
+            self._released = False
+            self._broken = False
+            # Las conexiones recién creadas no tienen registro de uso.
+            last_used = self._pool.last_used.pop(id(self._conn), None)
+            if last_used is None and not self._conn.closed:
+                return
+            if self._is_alive(last_used):
+                return
+            self._discard()
+
+    def _is_alive(self, last_used):
+        # conn.closed no detecta los cortes hechos por el servidor o la red.
+        if self._conn.closed:
+            return False
+        if time.monotonic() - last_used < POOL_IDLE_CHECK_SECONDS:
+            return True
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+            self._conn.rollback()
+            return True
+        except psycopg2.Error:
+            return False
+
+    def _discard(self):
+        """Cierra la conexión actual sin devolverla al pool."""
+        self._released = True
+        self._pool.putconn(self._conn, close=True)
 
     def cursor(self):
         return PgCursor(self._conn.cursor(cursor_factory=DictCursor))
 
     def execute(self, sql, params=None):
-        cur = self.cursor()
-        cur.execute(sql, params)
-        return cur
+        # Solo se reintenta un SELECT que abre la transacción: no hay cambios
+        # previos que perder ni escrituras que se puedan duplicar.
+        can_retry = (
+            sql.lstrip()[:6].upper() == "SELECT"
+            and self._conn.info.transaction_status == TRANSACTION_STATUS_IDLE
+        )
+        try:
+            cur = self.cursor()
+            cur.execute(sql, params)
+            return cur
+        except psycopg2.Error as exc:
+            if not _is_connection_error(exc):
+                raise
+            self._broken = True
+            if not can_retry:
+                raise
+            LOGGER.warning(
+                "Conexión a la base perdida (%s, pgcode=%s): %s. Reintentando.",
+                type(exc).__name__, exc.pgcode, str(exc).strip(),
+            )
+        self._discard()
+        self._acquire()
+        try:
+            cur = self.cursor()
+            cur.execute(sql, params)
+            return cur
+        except psycopg2.Error as exc:
+            self._broken = _is_connection_error(exc)
+            raise
 
     def commit(self):
         self._conn.commit()
@@ -1275,6 +575,9 @@ class PgConnection:
     def close(self):
         if self._released:
             return
+        if self._broken:
+            self._discard()
+            return
         try:
             # Las consultas SELECT también abren una transacción en psycopg2.
             # La dejamos limpia antes de devolverla al pool.
@@ -1282,6 +585,7 @@ class PgConnection:
         except Exception:
             pass
         try:
+            self._pool.last_used[id(self._conn)] = time.monotonic()
             self._pool.putconn(self._conn)
         finally:
             self._released = True
@@ -2192,6 +1496,22 @@ pages = [
     "Liquidaciones",
 ]
 
+NAV_ICONS = {
+    "Inicio": "home",
+    "Reservas": "luggage",
+    "Calendario": "calendar_month",
+    "Departamentos": "apartment",
+    "Propietarios": "group",
+    "Reportes": "bar_chart",
+    "Liquidaciones": "receipt_long",
+}
+
+
+def _on_nav_change():
+    """Cambia de sección, también desde pantallas internas como Detalle."""
+    st.session_state.page = st.session_state.nav_choice
+
+
 with st.sidebar:
     st.markdown('<div class="brand">🌸 Arriendos</div>', unsafe_allow_html=True)
     st.markdown(
@@ -2213,7 +1533,10 @@ with st.sidebar:
         "MENÚ",
         pages,
         index=pages.index(visible_page),
-        key="nav_choice"
+        key="nav_choice",
+        format_func=lambda name: f":material/{NAV_ICONS[name]}: {name}",
+        label_visibility="collapsed",
+        on_change=_on_nav_change,
     )
 
     # No reemplazar una pantalla interna (Detalle) por el valor del radio.
@@ -2488,17 +1811,42 @@ def fecha_corta_espanol(fecha):
     return f"{fecha.day} {_MESES[fecha.month - 1][:3]}"
 
 
-def page_section_header(title, subtitle, kicker="Gestión de arriendos temporales"):
+def _plural(count, singular, plural=None):
+    return f"{count} {singular if int(count) == 1 else plural or singular + 's'}"
+
+
+def _metric_grid(metrics, accent=False):
+    """Cifras destacadas; en celular se muestran de a dos por fila."""
+    cards = "".join(
+        f'<div class="metric-card"><div class="metric-label">{esc(label)}</div>'
+        f'<div class="metric-value{" metric-accent" if accent and i == 0 else ""}">'
+        f"{esc(value)}</div></div>"
+        for i, (label, value) in enumerate(metrics)
+    )
+    st.markdown(f'<div class="metric-grid">{cards}</div>', unsafe_allow_html=True)
+
+
+def _arrival_label(check_in, today):
+    days = (check_in - today).days
+    if days < 0:
+        return "En curso"
+    if days == 0:
+        return "Llega hoy"
+    if days == 1:
+        return "Llega mañana"
+    return f"Llega en {days} días"
+
+
+def page_section_header(title, subtitle):
     """Muestra la misma portada de Inicio, usando portada.jpg como imagen real."""
     image_uri = _portada_data_uri()
 
     if image_uri:
         hero_html = f"""
         <section class="hero page-hero">
-            <img class="hero-image" src="{image_uri}" alt="Portada de la aplicación">
+            <img class="hero-image" src="{image_uri}" alt="">
             <div class="hero-overlay"></div>
             <div class="hero-content">
-                <div class="hero-kicker">{kicker}</div>
                 <h1 class="hero-title">{title}</h1>
                 <div class="hero-text">{subtitle}</div>
             </div>
@@ -2508,7 +1856,6 @@ def page_section_header(title, subtitle, kicker="Gestión de arriendos temporale
         hero_html = f"""
         <section class="hero page-hero hero-no-image">
             <div class="hero-content">
-                <div class="hero-kicker">{kicker}</div>
                 <h1 class="hero-title">{title}</h1>
                 <div class="hero-text">{subtitle}</div>
             </div>
@@ -2527,13 +1874,12 @@ def page_inicio():
     if image_uri:
         hero_html = f"""
         <section class="hero">
-            <img class="hero-image" src="{image_uri}" alt="Portada de la aplicación">
+            <img class="hero-image" src="{image_uri}" alt="">
             <div class="hero-overlay"></div>
             <div class="hero-content">
-                <div class="hero-kicker">Gestión de arriendos temporales</div>
+                <div class="hero-date">{fecha_espanol(today).capitalize()}</div>
                 <h1 class="hero-title">Tu espacio,<br>tus reservas.</h1>
                 <div class="hero-text">Organiza tus departamentos, reservas, pagos y pendientes en un solo lugar.</div>
-                <div class="hero-date">{fecha_espanol(today).capitalize()}</div>
             </div>
         </section>
         """
@@ -2541,10 +1887,9 @@ def page_inicio():
         hero_html = f"""
         <section class="hero hero-no-image">
             <div class="hero-content">
-                <div class="hero-kicker">Gestión de arriendos temporales</div>
+                <div class="hero-date">{fecha_espanol(today).capitalize()}</div>
                 <h1 class="hero-title">Tu espacio,<br>tus reservas.</h1>
                 <div class="hero-text">Organiza tus departamentos, reservas, pagos y pendientes en un solo lugar.</div>
-                <div class="hero-date">{fecha_espanol(today).capitalize()}</div>
             </div>
         </section>
         """
@@ -2566,51 +1911,12 @@ def page_inicio():
     nights = sum(r["nights"] for r in month_res)
     pending = sum(max(r["total"] - r["paid"], 0) for r in month_res)
 
-    c1, c2, c3, c4 = st.columns(4)
-
-    with c1:
-        st.markdown(
-            f"""
-            <div class="metric-card">
-                <div class="metric-label">INGRESOS DEL MES</div>
-                <div class="metric-value metric-accent">{money(income)}</div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-    with c2:
-        st.markdown(
-            f"""
-            <div class="metric-card">
-                <div class="metric-label">RESERVAS DEL MES</div>
-                <div class="metric-value">{len(month_res)}</div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-    with c3:
-        st.markdown(
-            f"""
-            <div class="metric-card">
-                <div class="metric-label">NOCHES ARRENDADAS</div>
-                <div class="metric-value">{nights}</div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-
-    with c4:
-        st.markdown(
-            f"""
-            <div class="metric-card">
-                <div class="metric-label">SALDO PENDIENTE</div>
-                <div class="metric-value">{money(pending)}</div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
+    _metric_grid([
+        ("Ingresos del mes", money(income)),
+        ("Reservas del mes", len(month_res)),
+        ("Noches arrendadas", nights),
+        ("Saldo pendiente", money(pending)),
+    ], accent=True)
 
     st.markdown('<div class="section-title">Próximos arriendos</div>', unsafe_allow_html=True)
 
@@ -2622,23 +1928,22 @@ def page_inicio():
     if not upcoming:
         st.info("No hay próximos arriendos registrados.")
     else:
-        cols = st.columns(3)
-
         for i, r in enumerate(upcoming):
+            if i % 3 == 0:
+                cols = st.columns(3)
             ci = date.fromisoformat(r["check_in"])
             co = date.fromisoformat(r["check_out"])
+            tag_css = " now" if ci <= today else ""
 
-            with cols[i % 3]:
+            with cols[i % 3], st.container(border=True, key=f"card_upcoming_{r['id']}"):
                 st.markdown(
                     f"""
-                    <div class="reservation-card">
-                        <span class="reservation-tag">Próximo arriendo</span>
-                        <div class="reservation-name">{esc(r['guest'])}</div>
-                        <div class="reservation-info">
-                            {esc(r['dept_name'])} · {esc(r['condo'])}<br>
-                            {fecha_corta_espanol(ci)} → {fecha_corta_espanol(co)} {co.year}<br>
-                            {r['guests']} huéspedes · {r['nights']} noches
-                        </div>
+                    <span class="reservation-tag{tag_css}">{_arrival_label(ci, today)}</span>
+                    <div class="reservation-name">{esc(r['guest'])}</div>
+                    <div class="reservation-info">
+                        <span class="reservation-dates">{fecha_corta_espanol(ci)} → {fecha_corta_espanol(co)} {co.year}</span><br>
+                        {esc(r['dept_name'])} · {esc(r['condo'])}<br>
+                        {_plural(r['guests'], 'huésped', 'huéspedes')} · {_plural(r['nights'], 'noche')}
                     </div>
                     """,
                     unsafe_allow_html=True
@@ -2688,7 +1993,7 @@ def page_reservas():
         "Crea, revisa y administra tus reservas de forma simple y ordenada."
     )
 
-    tab_new, tab_list = st.tabs(["＋ Nueva reserva", "Reservas registradas"])
+    tab_new, tab_list = st.tabs([":material/add: Nueva reserva", "Reservas registradas"])
 
     departments = get_departments()
 
@@ -2708,23 +2013,13 @@ def page_reservas():
         )
         selected_dept = options[selected_label]
 
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns([2, 1.5, 1.2])
 
         with c1:
             guest = st.text_input("Nombre del huésped", key="new_guest")
-            phone = st.text_input("Teléfono / contacto", key="new_phone")
-            check_in = st.date_input(
-                "Entrada",
-                value=today_cl(),
-                key="new_checkin"
-            )
-            check_in_time = st.time_input(
-                "Hora de check-in",
-                value=datetime.strptime("15:00", "%H:%M").time(),
-                key="new_checkin_time"
-            )
-
         with c2:
+            phone = st.text_input("Teléfono / contacto", key="new_phone")
+        with c3:
             guests = st.number_input(
                 "Cantidad de huéspedes",
                 min_value=1,
@@ -2732,11 +2027,28 @@ def page_reservas():
                 value=1,
                 key=f"new_guests_{selected_dept['id']}"
             )
+
+        d1, d2, d3, d4 = st.columns(4)
+
+        with d1:
+            check_in = st.date_input(
+                "Entrada",
+                value=today_cl(),
+                key="new_checkin"
+            )
+        with d2:
+            check_in_time = st.time_input(
+                "Hora de check-in",
+                value=datetime.strptime("15:00", "%H:%M").time(),
+                key="new_checkin_time"
+            )
+        with d3:
             check_out = st.date_input(
                 "Salida",
                 value=today_cl() + timedelta(days=1),
                 key="new_checkout"
             )
+        with d4:
             check_out_time = st.time_input(
                 "Hora de check-out",
                 value=datetime.strptime("11:00", "%H:%M").time(),
@@ -2819,23 +2131,23 @@ def page_reservas():
             f"""
             <div class="payment-summary">
                 <div class="payment-card">
-                    <div class="payment-card-label">NOCHES</div>
+                    <div class="payment-card-label">Noches</div>
                     <div class="payment-card-value">{nights}</div>
                 </div>
                 <div class="payment-card">
-                    <div class="payment-card-label">TOTAL</div>
+                    <div class="payment-card-label">Total</div>
                     <div class="payment-card-value">{money(total)}</div>
                 </div>
                 <div class="payment-card">
-                    <div class="payment-card-label">ABONO ESPERADO</div>
+                    <div class="payment-card-label">Abono esperado</div>
                     <div class="payment-card-value">{money(deposit)}</div>
                 </div>
                 <div class="payment-card">
-                    <div class="payment-card-label">PAGO INICIAL</div>
+                    <div class="payment-card-label">Pago inicial</div>
                     <div class="payment-card-value">{money(initial_payment)}</div>
                 </div>
                 <div class="payment-card">
-                    <div class="payment-card-label">SALDO INICIAL</div>
+                    <div class="payment-card-label">Saldo inicial</div>
                     <div class="payment-card-value">{money(balance)}</div>
                 </div>
             </div>
@@ -2918,18 +2230,18 @@ def page_reservas():
             st.markdown(
                 f"""
                 <div class="detail-box">
-                    <div class="detail-label">HUÉSPED</div>
+                    <div class="detail-label">Huésped</div>
                     <div class="detail-value">{esc(reviewed["guest"])}</div><br>
-                    <div class="detail-label">CONTACTO</div>
+                    <div class="detail-label">Contacto</div>
                     <div class="detail-value">{esc(reviewed["phone"] or "No registrado")}</div><br>
-                    <div class="detail-label">DEPARTAMENTO</div>
+                    <div class="detail-label">Departamento</div>
                     <div class="detail-value">{esc(reviewed["condo"])} · {esc(reviewed["dept_name"])}</div><br>
-                    <div class="detail-label">ESTADÍA</div>
+                    <div class="detail-label">Estadía</div>
                     <div class="detail-value">
                         {reviewed["check_in"].strftime("%d/%m/%Y")} · {reviewed["check_in_time"].strftime("%H:%M")}
                         → {reviewed["check_out"].strftime("%d/%m/%Y")} · {reviewed["check_out_time"].strftime("%H:%M")}
                     </div><br>
-                    <div class="detail-label">HUÉSPEDES</div>
+                    <div class="detail-label">Huéspedes</div>
                     <div class="detail-value">{reviewed["guests"]}</div>
                 </div>
                 """,
@@ -2940,23 +2252,23 @@ def page_reservas():
                 f"""
                 <div class="payment-summary">
                     <div class="payment-card">
-                        <div class="payment-card-label">NOCHES</div>
+                        <div class="payment-card-label">Noches</div>
                         <div class="payment-card-value">{reviewed["nights"]}</div>
                     </div>
                     <div class="payment-card">
-                        <div class="payment-card-label">TOTAL</div>
+                        <div class="payment-card-label">Total</div>
                         <div class="payment-card-value">{money(reviewed["total"])}</div>
                     </div>
                     <div class="payment-card">
-                        <div class="payment-card-label">ABONO ESPERADO</div>
+                        <div class="payment-card-label">Abono esperado</div>
                         <div class="payment-card-value">{money(reviewed["deposit"])}</div>
                     </div>
                     <div class="payment-card">
-                        <div class="payment-card-label">PAGO INICIAL</div>
+                        <div class="payment-card-label">Pago inicial</div>
                         <div class="payment-card-value">{money(reviewed["initial_payment"])}</div>
                     </div>
                     <div class="payment-card">
-                        <div class="payment-card-label">SALDO INICIAL</div>
+                        <div class="payment-card-label">Saldo inicial</div>
                         <div class="payment-card-value">{money(reviewed["balance"] - reviewed["initial_payment"])}</div>
                     </div>
                 </div>
@@ -3053,24 +2365,24 @@ def page_reservas():
                 else ""
             )
 
-            col1, col2 = st.columns([5, 1])
+            col1, col2 = st.columns([5, 1], vertical_alignment="center")
 
             with col1:
                 st.markdown(
                     f"""
                     <div class="detail-box compact">
-                        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center">
-                            <b>{esc(r['guest'])}</b>
+                        <div class="row-head">
+                            <span class="row-name">{esc(r['guest'])}</span>
                             <span class="status-pill {pill}">{esc(r['status'])}</span>
                         </div>
-                        <span style="color:{MUTED}">
+                        <div class="row-meta">
                         {esc(r['condo'])} · {esc(r['dept_name'])} ·
                         {ci.strftime('%d/%m/%Y')} → {co.strftime('%d/%m/%Y')}
-                        </span><br>
-                        <span style="color:{MUTED};font-size:.85rem">
-                        Total {money(r['total'])} · Pagado {money(paid)} ·
-                        Saldo {money(balance)}
-                        </span>
+                        </div>
+                        <div class="row-meta">
+                        Total <b>{money(r['total'])}</b> · Pagado <b>{money(paid)}</b> ·
+                        Saldo <b>{money(balance)}</b>
+                        </div>
                     </div>
                     """,
                     unsafe_allow_html=True
@@ -3153,13 +2465,13 @@ def page_detalle():
         st.markdown(
             f"""
             <div class="detail-box compact">
-                <div class="detail-label">HUÉSPED</div>
+                <div class="detail-label">Huésped</div>
                 <div class="detail-value">{esc(r['guest'])}</div><br>
-                <div class="detail-label">CONTACTO</div>
+                <div class="detail-label">Contacto</div>
                 <div class="detail-value">{esc(r['phone'] or 'No registrado')}</div><br>
-                <div class="detail-label">DEPARTAMENTO</div>
+                <div class="detail-label">Departamento</div>
                 <div class="detail-value">{esc(r['condo'])} · {esc(r['dept_name'])}</div><br>
-                <div class="detail-label">PROPIETARIO</div>
+                <div class="detail-label">Propietario</div>
                 <div class="detail-value">{esc(r['owner_display_name'] or 'Sin asignar')}</div>
             </div>
             """,
@@ -3170,11 +2482,11 @@ def page_detalle():
         st.markdown(
             f"""
             <div class="detail-box">
-                <div class="detail-label">CHECK-IN</div>
+                <div class="detail-label">Check-in</div>
                 <div class="detail-value">{ci.strftime('%d/%m/%Y')} · {esc(r['check_in_time'])}</div><br>
-                <div class="detail-label">CHECK-OUT</div>
+                <div class="detail-label">Check-out</div>
                 <div class="detail-value">{co.strftime('%d/%m/%Y')} · {esc(r['check_out_time'])}</div><br>
-                <div class="detail-label">HUÉSPEDES / ORIGEN</div>
+                <div class="detail-label">Huéspedes / origen</div>
                 <div class="detail-value">{r['guests']} huéspedes · {esc(r['source'] or 'Directo')}</div>
             </div>
             """,
@@ -3194,19 +2506,19 @@ def page_detalle():
         f"""
         <div class="payment-summary">
             <div class="payment-card">
-                <div class="payment-card-label">TOTAL RESERVA</div>
+                <div class="payment-card-label">Total reserva</div>
                 <div class="payment-card-value">{money(r["total"])}</div>
             </div>
             <div class="payment-card">
-                <div class="payment-card-label">PAGADO</div>
+                <div class="payment-card-label">Pagado</div>
                 <div class="payment-card-value">{money(paid)}</div>
             </div>
             <div class="payment-card">
-                <div class="payment-card-label">ABONO ESPERADO</div>
+                <div class="payment-card-label">Abono esperado</div>
                 <div class="payment-card-value">{money(deposit_due)}</div>
             </div>
             <div class="payment-card">
-                <div class="payment-card-label">SALDO</div>
+                <div class="payment-card-label">Saldo</div>
                 <div class="payment-card-value">{money(balance)}</div>
             </div>
         </div>
@@ -3220,7 +2532,7 @@ def page_detalle():
     )
 
     if not cancelled:
-        with st.expander("＋ Registrar pago", expanded=False):
+        with st.expander(":material/add: Registrar pago", expanded=False):
             pay1, pay2, pay3 = st.columns([1, 1, 1])
             with pay1:
                 amount = st.number_input(
@@ -3582,6 +2894,66 @@ def page_detalle():
 # CALENDARIO
 # =========================================================
 
+def _month_grid(year, month, department_id, reservations, blocks):
+    """Mes de un departamento como cuadrícula HTML, con una barra por estadía.
+
+    Devuelve el HTML y la cantidad de noches libres. Una sola cuadrícula
+    mantiene las siete columnas también en celular.
+    """
+    # (inicio, fin, css, texto). Los bloqueos van primero: tienen prioridad.
+    stays = [
+        (b["start_date"], b["end_date"], " blocked", f"Mantención: {b['reason']}")
+        for b in blocks if b["department_id"] == department_id
+    ] + [
+        (
+            date.fromisoformat(str(r["check_in"])[:10]),
+            date.fromisoformat(str(r["check_out"])[:10]),
+            "", r["guest"],
+        )
+        for r in reservations if r["department_id"] == department_id
+    ]
+
+    def stay_on(day):
+        return next((stay for stay in stays if stay[0] <= day < stay[1]), None)
+
+    today = today_cl()
+    days = monthrange(year, month)[1]
+    first_weekday = date(year, month, 1).weekday()
+    free_nights = 0
+    cells = [
+        f'<div class="cal-head">{name}</div>'
+        for name in ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")
+    ]
+    cells += ['<div class="cal-day out"></div>'] * first_weekday
+
+    for number in range(1, days + 1):
+        current = date(year, month, number)
+        stay = stay_on(current)
+        bar = ""
+        title = "Disponible"
+        if stay is None:
+            free_nights += 1
+        else:
+            _, _, css, title = stay
+            starts = stay_on(current - timedelta(days=1)) is not stay
+            ends = stay_on(current + timedelta(days=1)) is not stay
+            # El texto va al comenzar la estadía y se repite cada semana.
+            show_text = starts or number == 1 or current.weekday() == 0
+            bar = (
+                f'<div class="cal-bar{css}{" start" if starts else ""}'
+                f'{" end" if ends else ""}">{esc(title) if show_text else ""}</div>'
+            )
+        past = " past" if current < today else ""
+        today_css = " today" if current == today else ""
+        cells.append(
+            f'<div class="cal-day{past}" title="{esc(title)}">'
+            f'<div class="cal-num{today_css}">{number}</div>{bar}</div>'
+        )
+
+    cells += ['<div class="cal-day out"></div>'] * (-(first_weekday + days) % 7)
+    return f'<div class="cal">{"".join(cells)}</div>', free_nights
+
+
 def page_calendario():
     page_section_header(
         "Calendario",
@@ -3598,7 +2970,26 @@ def page_calendario():
         st.warning("No hay departamentos registrados.")
         return
 
-    condo = st.selectbox("Condominio", condos, index=0)
+    c0, c1, c2 = st.columns([2, 1.2, 1])
+
+    with c0:
+        condo = st.selectbox("Condominio", condos, index=0)
+
+    with c1:
+        month = st.selectbox(
+            "Mes",
+            list(range(1, 13)),
+            index=today_cl().month - 1,
+            format_func=lambda x: _MESES[x - 1].capitalize()
+        )
+
+    with c2:
+        year = st.number_input(
+            "Año",
+            min_value=2025,
+            max_value=2035,
+            value=today_cl().year
+        )
 
     condo_depts = [d for d in departments if d["condo"] == condo]
 
@@ -3617,134 +3008,32 @@ def page_calendario():
     else:
         selected_depts = condo_depts
 
-    c1, c2 = st.columns(2)
-
-    with c1:
-        year = st.number_input(
-            "Año",
-            min_value=2025,
-            max_value=2035,
-            value=today_cl().year
-        )
-
-    with c2:
-        month = st.selectbox(
-            "Mes",
-            list(range(1, 13)),
-            index=today_cl().month - 1,
-            format_func=lambda x: _MESES[x - 1].capitalize()
-        )
-
     st.markdown(
         f'<div class="section-title">{_MESES[month - 1].capitalize()} de {year}</div>',
         unsafe_allow_html=True
     )
 
-    # Leyenda
     st.markdown(
-        f"""
-        <span class="availability-free">Disponible</span>
-        &nbsp;&nbsp;
-        <span class="availability-busy">Reservado</span>
-        &nbsp;&nbsp;
-        <span class="availability-blocked">Mantención</span>
-        """,
+        '<div class="legend"><span>Disponible</span>'
+        '<span class="busy">Reservado</span>'
+        '<span class="blocked">Mantención</span></div>',
         unsafe_allow_html=True
     )
 
     days = monthrange(year, month)[1]
 
     for dept in selected_depts:
+        grid, free_nights = _month_grid(year, month, dept["id"], reservations, blocks)
         st.markdown(
-            f'<div class="section-title">{esc(dept["name"])}</div>',
+            f'<div class="section-title">{esc(dept["name"])}'
+            f'<span class="section-note">{free_nights} de {days} noches libres</span></div>'
+            f"{grid}",
             unsafe_allow_html=True
         )
 
-        cols = st.columns(7)
-        weekday_names = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
-
-        for i, name in enumerate(weekday_names):
-            cols[i].markdown(
-                f"<div style='text-align:center;color:{MUTED};font-weight:700;font-size:.78rem'>{name}</div>",
-                unsafe_allow_html=True
-            )
-
-        first_weekday = date(year, month, 1).weekday()
-
-        cells = [None] * first_weekday + list(range(1, days + 1))
-
-        while len(cells) % 7 != 0:
-            cells.append(None)
-
-        for start in range(0, len(cells), 7):
-            cols = st.columns(7)
-
-            for idx, day_num in enumerate(cells[start:start + 7]):
-                with cols[idx]:
-                    if day_num is None:
-                        st.write("")
-                        continue
-
-                    current = date(year, month, day_num)
-
-                    busy = False
-                    blocked = False
-                    guest_name = ""
-                    block_reason = ""
-
-                    for b in blocks:
-                        if b["department_id"] != dept["id"]:
-                            continue
-                        if b["start_date"] <= current < b["end_date"]:
-                            blocked = True
-                            block_reason = b["reason"]
-                            break
-
-                    if not blocked:
-                        for r in reservations:
-                            if r["department_id"] != dept["id"]:
-                                continue
-
-                            ri = date.fromisoformat(str(r["check_in"])[:10])
-                            ro = date.fromisoformat(str(r["check_out"])[:10])
-
-                            if ri <= current < ro:
-                                busy = True
-                                guest_name = r["guest"]
-                                break
-
-                    cls = (
-                        "calendar-day busy" if busy
-                        else "calendar-day blocked" if blocked
-                        else "calendar-day"
-                    )
-                    status_class = "busy" if busy else "blocked" if blocked else "free"
-                    status_text = "Ocup." if busy else "Mant." if blocked else "Libre"
-                    dot = "🔴" if busy else "🛠️" if blocked else "🟢"
-                    title_text = (
-                        guest_name if busy
-                        else block_reason if blocked
-                        else "Disponible"
-                    )
-
-                    st.markdown(
-                        f"""
-                        <div class="{cls}" title="{esc(title_text)}">
-                            <div class="calendar-day-number">{day_num}</div>
-                            <div class="calendar-status {status_class}">{dot} {status_text}</div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-
-                    if busy:
-                        st.caption(guest_name)
-                    elif blocked:
-                        st.caption(f"Mantención: {block_reason}")
-
     st.divider()
 
-    st.markdown('<div class="section-title">🔎 Buscar disponibilidad</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">Buscar disponibilidad</div>', unsafe_allow_html=True)
     st.caption("Filtra por fechas, edificio y capacidad mínima de huéspedes.")
 
     max_capacity = max(int(d["capacity"]) for d in departments) if departments else 1
@@ -3785,7 +3074,8 @@ def page_calendario():
         )
 
     if st.button(
-        "🔍 Buscar departamentos disponibles",
+        "Buscar departamentos disponibles",
+        icon=":material/search:",
         type="primary",
         use_container_width=True
     ):
@@ -3833,11 +3123,10 @@ def page_calendario():
                             <div class="search-result-card">
                                 <div class="search-result-building">{esc(d['condo'])}</div>
                                 <div class="search-result-name">{esc(d['name'])}</div>
-                                <div>Hasta {d['capacity']} huéspedes</div>
-                                <div>{nights_search} noche(s)</div>
-                                <div>🌤️ {money(night_price)} / noche</div>
-                                <div style="margin-top:7px;font-weight:800;color:{FUCHSIA_DARK}">
-                                    Referencia: {money(total_reference)}
+                                <div class="facts">
+                                    <div><span>Capacidad</span><b>{_plural(d['capacity'], 'huésped', 'huéspedes')}</b></div>
+                                    <div><span>Por noche</span><b>{money(night_price)}</b></div>
+                                    <div><span>{_plural(nights_search, 'noche')}</span><b>{money(total_reference)}</b></div>
                                 </div>
                             </div>
                             """,
@@ -3867,7 +3156,7 @@ def page_departamentos():
         for o in owners
     }
 
-    with st.expander("＋ Agregar departamento"):
+    with st.expander(":material/add: Agregar departamento"):
         st.caption(
             "Registra el departamento y, si es un edificio nuevo, puedes subir su fotografía. "
             "La foto queda guardada en Supabase y se reutiliza para todos sus departamentos."
@@ -3985,7 +3274,7 @@ def page_departamentos():
 
         image_uri = _condo_image_data_uri(condo)
 
-        with st.container(border=True):
+        with st.container(border=True, key=f"card_condo_{slug}"):
             if image_uri:
                 st.markdown(
                     f"""
@@ -3993,9 +3282,8 @@ def page_departamentos():
                         <img src="{image_uri}" alt="{esc(condo)}">
                         <div class="building-overlay"></div>
                         <div class="building-content">
-                            <div class="building-kicker">Edificio / condominio</div>
                             <div class="building-name">{esc(condo)}</div>
-                            <div class="building-count">{len(deps)} departamento(s)</div>
+                            <div class="building-count">{_plural(len(deps), 'departamento')}</div>
                         </div>
                     </div>
                     """,
@@ -4006,9 +3294,8 @@ def page_departamentos():
                     f"""
                     <div class="building-card building-fallback">
                         <div class="building-content">
-                            <div class="building-kicker">Edificio / condominio</div>
                             <div class="building-name">{esc(condo)}</div>
-                            <div class="building-count">{len(deps)} departamento(s)</div>
+                            <div class="building-count">{_plural(len(deps), 'departamento')}</div>
                         </div>
                     </div>
                     """,
@@ -4018,9 +3305,10 @@ def page_departamentos():
             top_left, top_right = st.columns([3, 1])
             with top_left:
                 is_open = bool(st.session_state[state_key])
-                button_text = "▲ Ocultar departamentos" if is_open else "▼ Ver departamentos"
+                button_text = "Ocultar departamentos" if is_open else "Ver departamentos"
                 if st.button(
                     button_text,
+                    icon=":material/expand_less:" if is_open else ":material/expand_more:",
                     key=f"toggle_{slug}",
                     use_container_width=True
                 ):
@@ -4028,7 +3316,7 @@ def page_departamentos():
                     st.rerun()
 
             with top_right:
-                with st.popover("📷 Foto", use_container_width=True):
+                with st.popover("Foto", icon=":material/photo_camera:", use_container_width=True):
                     st.caption("Cambia la fotografía del edificio. Se guardará permanentemente en Supabase.")
                     replacement_photo = st.file_uploader(
                         "Nueva fotografía",
@@ -4054,7 +3342,6 @@ def page_departamentos():
                                 st.error(f"No se pudo guardar la fotografía: {exc}")
 
             if st.session_state[state_key]:
-                st.markdown('<div class="departments-inside"></div>', unsafe_allow_html=True)
                 dept_cols = st.columns(3)
 
                 for i, d in enumerate(deps):
@@ -4064,10 +3351,12 @@ def page_departamentos():
                             <div class="dept-card">
                                 <div class="dept-name">{esc(d['name'])}</div>
                                 <div class="dept-condo">{esc(d['condo'])}</div>
-                                <div>Hasta {d['capacity']} huéspedes</div>
-                                <div>❄️ Invierno · {money(d['winter_price'])}</div>
-                                <div>☀️ Verano · {money(d['summer_price'])}</div>
-                                <div>👤 {esc(d['owner_display_name'] or 'Sin propietario')}</div>
+                                <div class="facts">
+                                    <div><span>Capacidad</span><b>{_plural(d['capacity'], 'huésped', 'huéspedes')}</b></div>
+                                    <div><span>Invierno</span><b>{money(d['winter_price'])}</b></div>
+                                    <div><span>Verano</span><b>{money(d['summer_price'])}</b></div>
+                                    <div><span>Propietario</span><b>{esc(d['owner_display_name'] or 'Sin asignar')}</b></div>
+                                </div>
                             </div>
                             """,
                             unsafe_allow_html=True
@@ -4422,7 +3711,7 @@ def page_propietarios():
     owners = get_owners()
     departments = get_departments(include_inactive=True)
 
-    with st.expander("＋ Nuevo propietario", expanded=not owners):
+    with st.expander(":material/add: Nuevo propietario", expanded=not owners):
         with st.form("new_owner_form", clear_on_submit=True):
             c1, c2 = st.columns(2)
             with c1:
@@ -4528,19 +3817,19 @@ def page_propietarios():
 
         card_html = (
             '<div class="owner-card">'
-            '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+            '<div class="row-head">'
             "<div>"
-            f'<div style="font-size:1.08rem;font-weight:800">{esc(owner["full_name"])}</div>'
-            f'<div style="color:{MUTED};font-size:.86rem">'
+            f'<div class="row-name">{esc(owner["full_name"])}</div>'
+            '<div class="row-meta">'
             f'{esc(owner["rut"] or "Sin RUT")} · {esc(owner["phone"] or "Sin teléfono")}'
             f' · {esc(owner["email"] or "Sin email")}'
             "</div>"
             "</div>"
             f'<span class="status-pill {"ok" if owner["active"] else "danger"}">{active_label}</span>'
             "</div>"
-            f'<div style="margin-top:8px;color:{MUTED};font-size:.88rem">'
+            '<div class="row-meta">'
             f"Comisión: <b>{owner['commission_percent']}%</b> · "
-            f"{len(owned)} departamento(s) asignado(s)"
+            f"{_plural(len(owned), 'departamento asignado', 'departamentos asignados')}"
             "</div>"
             f"{bank_html}"
             "</div>"
@@ -4559,7 +3848,8 @@ def page_propietarios():
                 display_holder,
             )
             with st.popover(
-                "📋 Copiar datos bancarios",
+                "Copiar datos bancarios",
+                icon=":material/content_copy:",
                 key=f"owner_copy_{owner['id']}",
             ):
                 st.caption(
@@ -4648,7 +3938,11 @@ def _report_table(rows, numeric_columns=()):
     columns = list(rows[0].keys())
     numeric = {str(column) for column in numeric_columns}
 
-    head = "".join(f"<th>{esc(column)}</th>" for column in columns)
+    head = "".join(
+        f'<th style="text-align:{"right" if column in numeric else "left"}">'
+        f"{esc(column)}</th>"
+        for column in columns
+    )
     body = []
     for row in rows:
         cells = []
@@ -4715,24 +4009,17 @@ def page_reportes():
     available_nights = max(len(active_depts) * (month_end - month_start).days + len(active_depts), 1)
     occupancy = min(total_nights / available_nights * 100, 100)
 
-    m1, m2, m3, m4 = st.columns(4)
-    metrics = [
-        ("INGRESOS RESERVADOS", money(total_income)),
-        ("COBRADO", money(total_paid)),
-        ("SALDO PENDIENTE", money(total_pending)),
-        ("OCUPACIÓN", f"{occupancy:.0f}%"),
-    ]
-    for column, (label, value) in zip((m1, m2, m3, m4), metrics):
-        with column:
-            st.markdown(
-                f'<div class="metric-card"><div class="metric-label">{label}</div>'
-                f'<div class="metric-value">{value}</div></div>',
-                unsafe_allow_html=True,
-            )
+    _metric_grid([
+        ("Ingresos reservados", money(total_income)),
+        ("Cobrado", money(total_paid)),
+        ("Saldo pendiente", money(total_pending)),
+        ("Ocupación", f"{occupancy:.0f}%"),
+    ])
 
     st.caption(
-        f"{len(month_res)} reserva(s) · {total_nights} noche(s) vendidas en "
-        f"{len(active_depts)} departamento(s) activo(s)."
+        f"{_plural(len(month_res), 'reserva')} · "
+        f"{_plural(total_nights, 'noche vendida', 'noches vendidas')} en "
+        f"{_plural(len(active_depts), 'departamento activo', 'departamentos activos')}."
     )
 
     if not month_res:
@@ -4753,11 +4040,11 @@ def page_reportes():
     for condo, data in sorted(by_condo.items()):
         chart_rows.append({
             "Edificio": condo, "Tipo": "Ingresos",
-            "Monto": int(data["ingresos"]),
+            "Monto": int(data["ingresos"]), "Valor": money(data["ingresos"]),
         })
         chart_rows.append({
             "Edificio": condo, "Tipo": "Cobrado",
-            "Monto": int(data["cobrado"]),
+            "Monto": int(data["cobrado"]), "Valor": money(data["cobrado"]),
         })
 
     chart = (
@@ -4768,8 +4055,9 @@ def page_reportes():
                 "Monto:Q",
                 title=None,
                 axis=alt.Axis(
-                    format=",.0f", gridColor=PINK_LIGHT, labelColor=MUTED,
-                    domainColor=PINK_BORDER, tickColor=PINK_BORDER,
+                    labelExpr="'$' + replace(format(datum.value, ',.0f'), /,/g, '.')",
+                    tickCount=5, gridColor=LINE, labelColor=MUTED,
+                    domain=False, ticks=False, labelPadding=8,
                 ),
             ),
             y=alt.Y(
@@ -4779,26 +4067,29 @@ def page_reportes():
                     field="Monto", op="sum", order="descending"
                 ),
                 axis=alt.Axis(
-                    labelColor=TEXT, domainColor=PINK_BORDER,
-                    tickColor=PINK_BORDER,
+                    labelColor=TEXT, domain=False, ticks=False,
+                    labelPadding=10, labelLimit=160,
                 ),
             ),
-            xOffset=alt.XOffset("Tipo:N", sort=["Ingresos", "Cobrado"]),
+            yOffset=alt.YOffset("Tipo:N", sort=["Ingresos", "Cobrado"]),
             color=alt.Color(
                 "Tipo:N",
                 scale=alt.Scale(
                     domain=["Ingresos", "Cobrado"],
-                    range=[FUCHSIA, "#F4A6CD"],
+                    range=[FUCHSIA, "#EBA3C6"],
                 ),
                 legend=alt.Legend(orient="top", title=None, labelColor=TEXT),
             ),
             tooltip=[
                 alt.Tooltip("Edificio:N"),
                 alt.Tooltip("Tipo:N"),
-                alt.Tooltip("Monto:Q", format=",.0f", title="Monto (CLP)"),
+                alt.Tooltip("Valor:N", title="Monto"),
             ],
         )
-        .properties(height=max(120, 44 * len(by_condo)))
+        .properties(height=90 + 56 * len(by_condo), background="transparent")
+        .configure_axis(labelFontSize=13)
+        .configure_legend(labelFontSize=13)
+        .configure_view(stroke=None)
     )
     st.altair_chart(chart, use_container_width=True)
     st.caption(
@@ -5345,13 +4636,13 @@ def page_resumen_mensual():
         st.markdown(
             f"""
             <div class="payment-summary">
-                <div class="payment-card"><div class="payment-card-label">BRUTO</div>
+                <div class="payment-card"><div class="payment-card-label">Bruto</div>
                     <div class="payment-card-value">{money(totals['bruto'])}</div></div>
-                <div class="payment-card"><div class="payment-card-label">COMISIÓN</div>
+                <div class="payment-card"><div class="payment-card-label">Comisión</div>
                     <div class="payment-card-value">{money(totals['comision'])}</div></div>
-                <div class="payment-card"><div class="payment-card-label">GASTOS</div>
+                <div class="payment-card"><div class="payment-card-label">Gastos</div>
                     <div class="payment-card-value">{money(totals['gastos'])}</div></div>
-                <div class="payment-card"><div class="payment-card-label">NETO PROPIETARIO</div>
+                <div class="payment-card"><div class="payment-card-label">Neto propietario</div>
                     <div class="payment-card-value">{money(totals['neto'])}</div></div>
             </div>
             """,
@@ -5461,7 +4752,7 @@ def page_historial_liquidaciones():
         arrival = date.fromisoformat(str(document["check_in"])[:10]).strftime("%d/%m/%Y")
         departure = date.fromisoformat(str(document["check_out"])[:10]).strftime("%d/%m/%Y")
         with columns[i % 3]:
-            with st.container(border=True):
+            with st.container(border=True, key=f"card_liq_{sid}"):
                 st.markdown(f"""
                     <div class="liq-card-inner">
                         <span class="liq-card-tag">Llegada · {arrival}</span>
@@ -5672,18 +4963,12 @@ def page_preparar_liquidacion():
         amounts = calculate_owner_liquidation(r["total"], commission_percent, expenses)
         st.markdown("#### Resumen calculado automáticamente")
         summary_data = [
-            ("TOTAL ARRIENDO", amounts["gross_total"]),
-            (f"COMISIÓN ({commission_percent}%)", amounts["commission_amount"]),
-            ("GASTOS", amounts["expenses_total"]),
-            ("PARA EL PROPIETARIO", amounts["owner_net"]),
+            ("Total arriendo", amounts["gross_total"]),
+            (f"Comisión ({commission_percent}%)", amounts["commission_amount"]),
+            ("Gastos", amounts["expenses_total"]),
+            ("Para el propietario", amounts["owner_net"]),
         ]
-        for col, (label, amount) in zip(st.columns(4), summary_data):
-            with col:
-                st.markdown(
-                    f'<div class="metric-card"><div class="metric-label">{label}</div>'
-                    f'<div class="metric-value">{format_clp(amount)}</div></div>',
-                    unsafe_allow_html=True
-                )
+        _metric_grid([(label, format_clp(amount)) for label, amount in summary_data])
         st.caption(
             f"Cálculo: {format_clp(amounts['gross_total'])} - "
             f"{format_clp(amounts['commission_amount'])} - "
