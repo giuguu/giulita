@@ -220,16 +220,28 @@ WORKER = None  # trabajadora autenticada en esta ejecución
 PAGES = {}
 
 
-def entry_date(row):
-    """Fecha de ingreso del huésped de la reserva (la que ve la trabajadora).
-    Si la reserva ya no existe, se muestra la fecha del aseo."""
-    raw = row.get("check_in")
-    day = aseo._as_date(str(raw)[:10]) if raw else aseo._as_date(row["service_date"])
-    return day
+def window_head(row):
+    """Encabezado de la tarjeta: día del aseo y su ventana de trabajo."""
+    w = aseo.cleaning_window(row)
+    day = aseo.fecha_larga(row["service_date"])
+    span = f"de {w['start_time']} a {w['deadline_time']}" if w["same_day"] else f"desde {w['start_time']}"
+    return f"Aseo: {day} · {span}"
 
 
-def entry_text(row):
-    return "Ingreso: " + aseo.fecha_larga(entry_date(row))
+def window_html(row):
+    """Encabezado con la pastilla «Urgente» si el siguiente huésped llega ese día."""
+    urgent = aseo.cleaning_window(row)["same_day"]
+    return (f'<div class="job-date">{esc(window_head(row))}'
+            + (' <span class="pill danger">Urgente</span>' if urgent else "")
+            + "</div>")
+
+
+def arrival_fact(row):
+    w = aseo.cleaning_window(row)
+    if not w["deadline_date"]:
+        return ("Llega huésped", "Sin próximo ingreso")
+    when = aseo.fecha_larga(w["deadline_date"]).split(" de ")[0]
+    return ("Llega huésped", f"{when}, {w['deadline_time']}")
 
 
 def esc(value):
@@ -494,11 +506,10 @@ def page_disponibles():
                         </div>
                         <div class="job-price">{esc(aseo.money(row['price']))}</div>
                     </div>
-                    <div class="job-date">{esc(entry_text(row))}</div>
+                    {window_html(row)}
                     {facts([
-                        ("Hora de ingreso", row.get("check_in_time") or "15:00"),
+                        arrival_fact(row),
                         ("Huéspedes", row.get("guests")),
-                        ("Próximo ingreso", aseo.fecha_corta(row["next_check_in"]) if row.get("next_check_in") else "Sin reserva próxima"),
                         ("Cupos", slots_text),
                     ])}
                     {instructions_box("Instrucciones", row.get("instructions"))}
@@ -530,7 +541,7 @@ def page_disponibles():
             for row in hidden:
                 c1, c2 = st.columns([3, 2], vertical_alignment="center")
                 c1.markdown(f"**{esc(row['department_name'])}** · {esc(row['condo_name'])}  \n"
-                            f"{esc(entry_text(row))}")
+                            f"{esc(window_head(row))}")
                 if c2.button("Volver a mostrar", key=f"restore_{row['id']}", width="stretch"):
                     with conexion() as conn:
                         aseo.restore_request(conn, row["id"], WORKER["id"])
@@ -562,8 +573,8 @@ def my_card(row, prefix):
                 </div>
                 <span class="pill {css}">{esc(label)}</span>
             </div>
-            <div class="job-date">{esc(entry_text(row))}</div>
-            {facts([("Precio del servicio", aseo.money(row['price'])), *extra])}
+            {window_html(row)}
+            {facts([arrival_fact(row), ("Precio del servicio", aseo.money(row['price'])), *extra])}
             """,
             unsafe_allow_html=True,
         )
@@ -673,7 +684,7 @@ def assignment_detail(assignment_id):
             </div>
             <span class="pill {css}">{esc(label)}</span>
         </div>
-        <div class="job-date">{esc(entry_text(row))}</div>
+        {window_html(row)}
         """,
         unsafe_allow_html=True,
     )
@@ -681,7 +692,7 @@ def assignment_detail(assignment_id):
     info = [
         ("Precio del servicio", aseo.money(row["price"])),
         ("Te corresponde", aseo.money(row["earning_amount"]) if row.get("earning_amount") is not None else "Por definir"),
-        ("Hora de ingreso", row.get("check_in_time")),
+        arrival_fact(row),
         ("Huéspedes", row.get("guests")),
         ("Tomado el", aseo.fecha_hora(row["taken_at"])),
         ("Cupo", f"{row['slot_number']} de {row['slots']}"),
@@ -965,7 +976,7 @@ def page_ingresos():
                     <div class="job-head">
                         <div>
                             <div class="job-title">{esc(row['department_name'])}</div>
-                            <div class="job-place">{esc(row['condo_name'])} · Ingreso {esc(aseo.fecha_corta(entry_date(row)))}</div>
+                            <div class="job-place">{esc(row['condo_name'])} · Aseo {esc(aseo.fecha_corta(row['service_date']))}</div>
                         </div>
                         <span class="pill {css}">{esc(label)}</span>
                     </div>
@@ -1002,7 +1013,7 @@ def page_calificaciones():
                     <div class="job-head">
                         <div>
                             <div class="job-title">{esc(row['department_name'])}</div>
-                            <div class="job-place">{esc(row['condo_name'])} · Ingreso {esc(aseo.fecha_corta(entry_date(row)))}</div>
+                            <div class="job-place">{esc(row['condo_name'])} · Aseo {esc(aseo.fecha_corta(row['service_date']))}</div>
                         </div>
                         {stars(row['score'])}
                     </div>
