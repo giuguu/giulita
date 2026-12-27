@@ -677,5 +677,56 @@ class AseoIntegrationTests(unittest.TestCase):
         self.conn.rollback()
 
 
+    # ----------------------------------------------------- protección de datos
+    def test_22_data_cannot_be_deleted_or_reset_without_confirmation(self):
+        aseo.ensure_prices_keys(self.conn)  # aplica la migración 008
+        rid = self.reserve(dept=self.dept_b, start=120)
+        req = self.request_for(rid)
+        blocked = psycopg2.errors.InsufficientPrivilege
+        for sql, params in (
+            ("DELETE FROM reservations WHERE id=%s", (rid,)),
+            ("DELETE FROM cleaning_requests WHERE id=%s", (req["id"],)),
+            ("DELETE FROM cleaning_workers WHERE id=%s", (self.w3,)),
+            ("DELETE FROM departments WHERE id=%s", (self.dept_b,)),
+            ("TRUNCATE reservations CASCADE", ()),
+            ("TRUNCATE cleaning_requests CASCADE", ()),
+            ("TRUNCATE owner_liquidations CASCADE", ()),
+            ("UPDATE audit_log SET action='x'", ()),
+            ("DELETE FROM audit_log", ()),
+        ):
+            with self.assertRaises(blocked, msg=sql):
+                self.conn.execute(sql, params)
+            self.conn.rollback()
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM reservations WHERE id=%s", (rid,)), 1)
+        # Con la confirmación de la administradora (botón del panel) sí se puede.
+        self.app["delete_reservation"](rid)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM reservations WHERE id=%s", (rid,)), 0)
+        # La solicitud de aseo de la reserva eliminada se conserva (historial).
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM cleaning_requests WHERE id=%s",
+                                     (req["id"],)), 1)
+        # La confirmación vale solo para esa transacción.
+        other = self.reserve(dept=self.dept_b, start=125)
+        with self.assertRaises(blocked):
+            self.conn.execute("DELETE FROM reservations WHERE id=%s", (other,))
+        self.conn.rollback()
+        # Quitar el valor del aseo de un departamento (acción del panel) funciona.
+        aseo.set_department_price(self.conn, self.dept_b, 31000)
+        aseo.set_department_price(self.conn, self.dept_b, None)
+        self.assertIsNone({r["department_id"]: r["price"]
+                           for r in aseo.department_prices(self.conn)}[self.dept_b])
+        aseo.set_department_price(self.conn, self.dept_b, 30000)
+        # Los montos pagados a trabajadoras no se pueden borrar.
+        paid = self.scalar("SELECT MIN(id) FROM cleaning_earnings WHERE payment_id IS NOT NULL")
+        if paid:
+            self.conn.execute(aseo.CONFIRM_DELETE_SQL)
+            with self.assertRaises(blocked):
+                self.conn.execute("DELETE FROM cleaning_earnings WHERE id=%s", (paid,))
+            self.conn.rollback()
+        # La migración se puede volver a ejecutar sin problemas.
+        sql = (ROOT / "migrations" / "008_data_protection.sql").read_text(encoding="utf-8")
+        self.conn.execute(sql.replace("BEGIN;", "").replace("COMMIT;", ""))
+        self.conn.commit()
+
+
 if __name__ == "__main__":
     unittest.main()

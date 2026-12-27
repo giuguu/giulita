@@ -1059,18 +1059,9 @@ def main():
         else:
             st.session_state[TOKEN_KEY] = token
 
-    if WORKER is None:
-        if st.session_state.pop("portal_clear_cookie", False):
-            _cookie_script("", 0)
-        st.navigation([st.Page(page_login, title="Ingresar", icon=":material/login:")],
-                      position="hidden").run()
-        st.stop()
-
-    if WORKER["must_change_password"]:
-        st.navigation([st.Page(page_first_password, title="Crear contraseña",
-                               icon=":material/key:")], position="hidden").run()
-        st.stop()
-
+    # Las páginas se registran siempre, con o sin sesión: así una dirección
+    # como /disponibles nunca muestra «Page not found»; sin sesión se ve el
+    # inicio de sesión y, al ingresar, se abre la página pedida.
     PAGES = {
         "inicio": st.Page(page_inicio, title="Inicio", icon=":material/home:", default=True),
         "disponibles": st.Page(page_disponibles, title="Aseos disponibles",
@@ -1085,6 +1076,17 @@ def main():
                           url_path="perfil"),
     }
     page = st.navigation(list(PAGES.values()), position="hidden")
+
+    if WORKER is None:
+        if st.session_state.pop("portal_clear_cookie", False):
+            _cookie_script("", 0)
+        page_login()
+        st.stop()
+
+    if WORKER["must_change_password"]:
+        page_first_password()
+        st.stop()
+
     pending_cookie = st.session_state.pop("portal_cookie", None)
     if pending_cookie:
         _cookie_script(pending_cookie, aseo.REMEMBER_DAYS * 86400)

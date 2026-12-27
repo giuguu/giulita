@@ -745,6 +745,7 @@ def init_db():
 
 
 init_db()
+aseo_admin.asegurar_base(db_connection)
 
 # =========================================================
 # FUNCIONES
@@ -849,6 +850,7 @@ def delete_department_safe(department_id):
                 "El departamento tiene reservas o liquidaciones asociadas. "
                 "Archívalo en lugar de eliminarlo."
             )
+        cur.execute("SELECT set_config('arriendos.borrado_confirmado', 'si', true)")  # borrado confirmado por la administradora
         cur.execute("DELETE FROM departments WHERE id=?", (department_id,))
         conn.commit()
         return row["condo"]
@@ -997,6 +999,7 @@ def add_season(name, start_date, end_date, price_per_night,
 def delete_season(season_id):
     conn = db()
     try:
+        conn.execute("SELECT set_config('arriendos.borrado_confirmado', 'si', true)")  # borrado confirmado por la administradora
         conn.execute("DELETE FROM seasons WHERE id=?", (int(season_id),))
         conn.commit()
     except Exception:
@@ -1042,6 +1045,7 @@ def add_block(department_id, start_date, end_date, reason="Mantención"):
 def delete_block(block_id):
     conn = db()
     try:
+        conn.execute("SELECT set_config('arriendos.borrado_confirmado', 'si', true)")  # borrado confirmado por la administradora
         conn.execute("DELETE FROM department_blocks WHERE id=?", (int(block_id),))
         conn.commit()
     except Exception:
@@ -1251,6 +1255,7 @@ def delete_reservation(reservation_id):
                 "La reserva tiene pagos o liquidaciones. Cancélala para conservar "
                 "el historial en lugar de eliminarla."
             )
+        cur.execute("SELECT set_config('arriendos.borrado_confirmado', 'si', true)")  # borrado confirmado por la administradora
         cur.execute("DELETE FROM checklist WHERE reservation_id=?", (reservation_id,))
         cur.execute("DELETE FROM reservations WHERE id=?", (reservation_id,))
         conn.commit()
@@ -1780,6 +1785,7 @@ def delete_condo_image_if_unused(condo):
             (condo,)
         ).fetchone()["total"]
         if int(remaining) == 0:
+            conn.execute("SELECT set_config('arriendos.borrado_confirmado', 'si', true)")  # al eliminar el último departamento del edificio
             conn.execute("DELETE FROM condo_images WHERE condo_key=?", (condo_key,))
             conn.commit()
             _get_condo_image_cached.clear()
@@ -3668,16 +3674,35 @@ def page_departamentos():
                                             f"{money(season['price_per_night'])}/noche"
                                         )
                                     with sc2:
-                                        if st.button(
-                                            "Quitar",
-                                            key=f"del_season_{season['id']}",
-                                            use_container_width=True,
-                                        ):
-                                            try:
-                                                delete_season(season["id"])
-                                            except Exception as exc:
-                                                st.error(str(exc))
-                                            else:
+                                        confirm_key = f"confirm_del_season_{season['id']}"
+                                        if not st.session_state.get(confirm_key):
+                                            if st.button(
+                                                "Quitar",
+                                                key=f"del_season_{season['id']}",
+                                                use_container_width=True,
+                                            ):
+                                                st.session_state[confirm_key] = True
+                                                st.rerun()
+                                        else:
+                                            if st.button(
+                                                "Sí, quitar",
+                                                key=f"del_season_yes_{season['id']}",
+                                                type="primary",
+                                                use_container_width=True,
+                                            ):
+                                                try:
+                                                    delete_season(season["id"])
+                                                except Exception as exc:
+                                                    st.error(str(exc))
+                                                else:
+                                                    st.session_state.pop(confirm_key, None)
+                                                    st.rerun()
+                                            if st.button(
+                                                "Cancelar",
+                                                key=f"del_season_no_{season['id']}",
+                                                use_container_width=True,
+                                            ):
+                                                st.session_state.pop(confirm_key, None)
                                                 st.rerun()
                             else:
                                 st.caption("Sin temporadas propias. Se usan los precios de invierno/verano.")
@@ -3734,16 +3759,35 @@ def page_departamentos():
                                             f"{block['end_date']:%d/%m/%Y}"
                                         )
                                     with bc2:
-                                        if st.button(
-                                            "Quitar",
-                                            key=f"del_block_{block['id']}",
-                                            use_container_width=True,
-                                        ):
-                                            try:
-                                                delete_block(block["id"])
-                                            except Exception as exc:
-                                                st.error(str(exc))
-                                            else:
+                                        confirm_key = f"confirm_del_block_{block['id']}"
+                                        if not st.session_state.get(confirm_key):
+                                            if st.button(
+                                                "Quitar",
+                                                key=f"del_block_{block['id']}",
+                                                use_container_width=True,
+                                            ):
+                                                st.session_state[confirm_key] = True
+                                                st.rerun()
+                                        else:
+                                            if st.button(
+                                                "Sí, quitar",
+                                                key=f"del_block_yes_{block['id']}",
+                                                type="primary",
+                                                use_container_width=True,
+                                            ):
+                                                try:
+                                                    delete_block(block["id"])
+                                                except Exception as exc:
+                                                    st.error(str(exc))
+                                                else:
+                                                    st.session_state.pop(confirm_key, None)
+                                                    st.rerun()
+                                            if st.button(
+                                                "Cancelar",
+                                                key=f"del_block_no_{block['id']}",
+                                                use_container_width=True,
+                                            ):
+                                                st.session_state.pop(confirm_key, None)
                                                 st.rerun()
                             else:
                                 st.caption("Sin bloqueos. Las fechas están disponibles para reservar.")

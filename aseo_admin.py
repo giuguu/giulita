@@ -93,6 +93,17 @@ def _run(action, success, *args, **kwargs):
 _CTX = {}
 
 
+def asegurar_base(db_connection):
+    """Aplica al abrir el panel las migraciones automáticas del módulo de aseo
+    (precios, llaves y protección contra borrados). Nunca impide usar el panel."""
+    try:
+        with db_connection() as conn:
+            if aseo.module_ready(conn):
+                aseo.ensure_prices_keys(conn)
+    except Exception:  # el panel sigue funcionando; la sección Aseos lo reintenta
+        pass
+
+
 def render(db_connection, header, metric_grid):
     """Punto de entrada llamado por app.py."""
     _CTX.update(db=db_connection, metric_grid=metric_grid)

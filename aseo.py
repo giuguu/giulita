@@ -2012,6 +2012,11 @@ KEY_RETURN_PLACES = ("administracion", "conserjeria", "propietario", "huesped", 
 
 
 PANEL_PRICES_SCHEMA = Path(__file__).resolve().parent / "migrations" / "007_prices_panel_rules.sql"
+PROTECTION_SCHEMA = Path(__file__).resolve().parent / "migrations" / "008_data_protection.sql"
+
+# Confirmación de borrado (migración 008): solo una acción que la
+# administradora confirma en el panel la envía, dentro de su transacción.
+CONFIRM_DELETE_SQL = "SELECT set_config('arriendos.borrado_confirmado', 'si', true)"
 
 
 def _apply_sql_file(conn, path):
@@ -2023,8 +2028,9 @@ def _apply_sql_file(conn, path):
 
 def ensure_prices_keys(conn):
     """Crea las tablas de valor por departamento y de llaves si faltan
-    (migración 006) y deja el panel «Precios» como única fuente del precio
-    (migración 007). Cada paso se aplica una sola vez."""
+    (migración 006), deja el panel «Precios» como única fuente del precio
+    (migración 007) y activa la protección contra borrados (migración 008).
+    Cada paso se aplica una sola vez."""
     row = _row(conn.execute("""
         SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
            AND to_regclass('public.department_keys') IS NOT NULL AS ready
@@ -2038,6 +2044,11 @@ def ensure_prices_keys(conn):
     """))
     if row and row["old_rule"]:
         _apply_sql_file(conn, PANEL_PRICES_SCHEMA)
+    row = _row(conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_protect_audit') AS ready"
+    ))
+    if not (row and row["ready"]):
+        _apply_sql_file(conn, PROTECTION_SCHEMA)
 
 
 def department_prices(conn):
@@ -2090,6 +2101,7 @@ def _upsert_department_price(conn, department_id, price, actor):
     ))
     old_price = old["price"] if old else None
     if price is None:
+        conn.execute(CONFIRM_DELETE_SQL)
         conn.execute("DELETE FROM cleaning_department_prices WHERE department_id=%s",
                      (int(department_id),))
     else:
