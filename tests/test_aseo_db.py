@@ -728,23 +728,5 @@ class AseoIntegrationTests(unittest.TestCase):
         self.conn.commit()
 
 
-    # ----------------------------------------------------- ventana del aseo
-    def test_23_back_to_back_reservations_show_same_day_window(self):
-        first = self.reserve(dept=self.dept_b, start=140, nights=3)   # sale el día 143
-        self.reserve(dept=self.dept_b, start=143, nights=2)           # entra el día 143
-        req = self.request_for(first)
-        day = TODAY + timedelta(days=143)
-        listed = {r["id"]: r for r in aseo.list_requests(self.conn)}[req["id"]]
-        board = {r["id"]: r for r in aseo.available_requests(self.conn, self.w3)}[req["id"]]
-        for row in (listed, board, aseo.get_request(self.conn, req["id"])):
-            self.assertEqual(aseo._as_date(row["next_check_in"]), day)
-            self.assertEqual(row["next_check_in_time"], "15:00")
-            self.assertTrue(aseo.cleaning_window(row)["same_day"])
-        aid = aseo.take_request(self.conn, req["id"], self.w3)
-        mine = {r["assignment_id"]: r for r in aseo.my_assignments(self.conn, self.w3)}[aid]
-        self.assertTrue(aseo.cleaning_window(mine)["same_day"])
-        self.assertEqual(aseo.cleaning_window(mine)["start_time"], "11:00")
-
-
 if __name__ == "__main__":
     unittest.main()

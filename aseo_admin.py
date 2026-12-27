@@ -144,12 +144,6 @@ def render(db_connection, header, metric_grid):
 # SOLICITUDES
 # =========================================================
 
-def _window_text(req):
-    w = aseo.cleaning_window(req)
-    text = f"{aseo.fecha_larga(req['service_date']).capitalize()} · {w['text']}"
-    return text + (" · URGENTE" if w["same_day"] else "")
-
-
 def _requests_view():
     selected = st.session_state.get(STATE_REQUEST)
     if selected:
@@ -189,8 +183,8 @@ def _requests_view():
             str(r.get(k) or "") for k in ("condo_name", "department_name", "active_workers")
         ).casefold())
     ]
-    st.caption(f"{len(shown)} solicitudes. Cada reserva genera un solo aseo, entre la "
-               "salida del huésped y la entrada del siguiente.")
+    st.caption(f"{len(shown)} solicitudes. Cada reserva genera una sola solicitud de aseo; "
+               "se muestra la fecha de ingreso del huésped.")
     if not shown:
         if not rows:
             st.warning("No hay ninguna solicitud de aseo en la base de datos. Las solicitudes "
@@ -203,9 +197,6 @@ def _requests_view():
     for r in shown[:150]:
         label, css = aseo.request_state(r, today)
         active = int(r["pending_count"]) + int(r["approved_count"])
-        window = aseo.cleaning_window(r)
-        urgent = (' <span class="status-pill danger">Urgente</span>'
-                  if window["same_day"] and r["status"] in aseo.OPEN_REQUEST else "")
         col1, col2 = st.columns([5, 1], vertical_alignment="center")
         with col1:
             st.markdown(
@@ -216,10 +207,7 @@ def _requests_view():
                         <span class="status-pill {css}">{esc(label)}</span>
                     </div>
                     <div class="row-meta">
-                        {esc(aseo.fecha_larga(r['service_date']).capitalize())} ·
-                        {esc(window['text'])}{urgent}
-                    </div>
-                    <div class="row-meta">
+                        Ingreso: {esc(aseo.fecha_larga(str(r['check_in'])[:10] if r.get('check_in') else r['service_date']))} ·
                         Precio <b>{esc(aseo.money(r['price']))}</b> ·
                         Cupos <b>{active}/{int(r['slots'])}</b>
                     </div>
@@ -281,10 +269,8 @@ def _request_detail(request_id):
         _box([
             ("Reserva asociada", reservation),
             ("Estado de la reserva", req.get("reservation_status")),
-            ("Ventana del aseo", _window_text(req)),
-            ("Llega el próximo huésped",
-             f"{aseo.fecha_larga(req['next_check_in'])}, {aseo.cleaning_window(req)['deadline_time']}"
-             if req.get("next_check_in") else "Sin reserva próxima"),
+            ("Salida del huésped", req.get("check_out_time")),
+            ("Próximo ingreso", aseo.fecha_larga(req["next_check_in"]) if req.get("next_check_in") else "Sin reserva próxima"),
             ("Dirección", req.get("address")),
         ])
     if req.get("guest") is not None:

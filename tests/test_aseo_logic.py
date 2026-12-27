@@ -134,26 +134,5 @@ class OrderTests(unittest.TestCase):
                                              ("2026-12-27", 28), ("2026-12-22", 25)])]
         self.assertEqual([r["id"] for r in aseo.fifo(rows, TODAY)], [2, 0, 3, 4, 1])
 
-class WindowTests(unittest.TestCase):
-    def test_same_day_arrival_is_urgent(self):
-        w = aseo.cleaning_window({"service_date": date(2026, 12, 31), "check_out_time": "11:00",
-                                  "next_check_in": "2026-12-31", "next_check_in_time": "15:00"})
-        self.assertTrue(w["same_day"])
-        self.assertEqual((w["start_time"], w["deadline_time"]), ("11:00", "15:00"))
-        self.assertEqual(w["text"], "de 11:00 a 15:00 · llega huésped ese día")
-
-    def test_later_arrival_and_defaults(self):
-        w = aseo.cleaning_window({"service_date": date(2026, 12, 31), "check_out_time": None,
-                                  "next_check_in": "2027-01-02", "next_check_in_time": ""})
-        self.assertFalse(w["same_day"])
-        self.assertEqual(w["deadline_date"], date(2027, 1, 2))
-        self.assertEqual(w["text"], "desde 11:00 · próximo huésped: sáb 2 ene, 15:00")
-
-    def test_without_next_reservation(self):
-        w = aseo.cleaning_window({"service_date": date(2026, 12, 31), "check_out_time": "10:00"})
-        self.assertIsNone(w["deadline_date"])
-        self.assertEqual(w["text"], "desde 10:00 · sin próximo ingreso")
-
-
 if __name__ == "__main__":
     unittest.main()

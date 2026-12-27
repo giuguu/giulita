@@ -389,29 +389,6 @@ def fecha_corta(value) -> str:
     return f"{_DIAS[d.weekday()][:3]} {d.day} {_MESES[d.month - 1][:3]}"
 
 
-DEFAULT_CHECK_OUT = "11:00"
-DEFAULT_CHECK_IN = "15:00"
-
-
-def cleaning_window(row) -> dict:
-    """Ventana de trabajo de un aseo: desde la salida del huésped (día del
-    aseo) hasta la entrada del siguiente huésped del departamento."""
-    start = (row.get("check_out_time") or DEFAULT_CHECK_OUT).strip() or DEFAULT_CHECK_OUT
-    day = _as_date(row["service_date"])
-    nxt = row.get("next_check_in")
-    if not nxt:
-        return {"start_time": start, "deadline_date": None, "deadline_time": None,
-                "same_day": False, "text": f"desde {start} · sin próximo ingreso"}
-    deadline = _as_date(nxt)
-    end = (row.get("next_check_in_time") or DEFAULT_CHECK_IN).strip() or DEFAULT_CHECK_IN
-    if deadline == day:
-        text = f"de {start} a {end} · llega huésped ese día"
-    else:
-        text = f"desde {start} · próximo huésped: {fecha_corta(deadline)}, {end}"
-    return {"start_time": start, "deadline_date": deadline, "deadline_time": end,
-            "same_day": deadline == day, "text": text}
-
-
 def fecha_hora(value) -> str:
     """Fecha y hora en Chile: '03/01/2027 14:05'."""
     if not value:
@@ -922,19 +899,6 @@ def sync_requests(conn, since=None):
     return int(row["n"]) if row else 0
 
 
-_NEXT_CHECK_IN = """
-    (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
-      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
-        AND left(r2.check_in, 10)::date >= cr.service_date
-        AND r2.id <> cr.origin_reservation_id) AS next_check_in,
-    (SELECT r2.check_in_time FROM reservations r2
-      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
-        AND left(r2.check_in, 10)::date >= cr.service_date
-        AND r2.id <> cr.origin_reservation_id
-      ORDER BY left(r2.check_in, 10), r2.id LIMIT 1) AS next_check_in_time
-"""
-
-
 _REQUEST_COUNTS = """
     (SELECT COUNT(*) FROM cleaning_assignments a
       WHERE a.request_id=cr.id AND a.status='pendiente') AS pending_count,
@@ -947,7 +911,11 @@ _REQUEST_COUNTS = """
     (SELECT COALESCE(SUM(e.amount), 0) FROM cleaning_earnings e
        JOIN cleaning_assignments a ON a.id=e.assignment_id
       WHERE a.request_id=cr.id) AS distributed,
-""" + _NEXT_CHECK_IN
+    (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
+      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
+        AND left(r2.check_in, 10)::date >= cr.service_date
+        AND r2.id <> cr.origin_reservation_id) AS next_check_in
+"""
 
 
 def list_requests(conn):
@@ -1377,7 +1345,10 @@ def available_requests(conn, worker_id, dismissed=False):
                    SELECT COUNT(*) FROM cleaning_assignments a
                    WHERE a.request_id=cr.id AND a.status IN ('pendiente', 'aprobada')
                ) AS free_slots,
-               {_NEXT_CHECK_IN}
+               (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
+                 WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
+                   AND left(r2.check_in, 10)::date >= cr.service_date
+                   AND r2.id <> cr.origin_reservation_id) AS next_check_in
         FROM cleaning_requests cr
         LEFT JOIN reservations r ON r.id=cr.reservation_id
         WHERE cr.status IN ('abierta', 'en_proceso')
@@ -1517,8 +1488,7 @@ _MY_ASSIGNMENTS = """
            rt.score,
            (g.assignment_id IS NOT NULL) AS has_general,
            (wn.assignment_id IS NOT NULL) AS has_windows,
-           (l.assignment_id IS NOT NULL) AS has_laundry,
-""" + _NEXT_CHECK_IN + """
+           (l.assignment_id IS NOT NULL) AS has_laundry
     FROM cleaning_assignments a
     JOIN cleaning_requests cr ON cr.id=a.request_id
     LEFT JOIN reservations r ON r.id=cr.reservation_id
