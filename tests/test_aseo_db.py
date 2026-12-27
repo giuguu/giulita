@@ -218,7 +218,8 @@ class AseoIntegrationTests(unittest.TestCase):
         self.assertIsNone(req["price"])
         self.assertEqual(req["price_source"], "sin_precio")
 
-    def test_03_price_from_saved_liquidation(self):
+    def test_03_saved_liquidation_does_not_override_prices_panel(self):
+        aseo.ensure_prices_keys(self.conn)
         rid = self.reserve(start=30)
         reservation = dict(self.conn.execute(
             "SELECT * FROM reservations WHERE id=%s", (rid,)
@@ -230,7 +231,7 @@ class AseoIntegrationTests(unittest.TestCase):
         )
         aseo.sync_requests(self.conn)
         req = self.request_for(rid)
-        self.assertEqual((req["price"], req["price_source"]), (32000, "liquidacion"))
+        self.assertEqual((req["price"], req["price_source"]), (25000, "departamento"))
         # La liquidación quedó guardada igual que siempre.
         self.assertEqual(self.scalar(
             "SELECT expenses_total FROM owner_liquidations WHERE reservation_id=%s", (rid,)
@@ -571,45 +572,66 @@ class AseoIntegrationTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in shown][:n], [r["id"] for r in rows][:n])
 
     # ----------------------------------------------------- valor del aseo por departamento
-    def test_18_department_price_fills_and_applies_to_new_reservations(self):
-        manual_rid = self.reserve(dept=self.dept_b, start=70)
-        auto_rid = self.reserve(dept=self.dept_b, start=75)
-        manual = self.request_for(manual_rid)
-        aseo.set_request_price(self.conn, manual["id"], 19000)  # precio a mano, sin recordar
-        self.assertIsNone(self.request_for(auto_rid)["price"])
-        # Al aplicar la migración se rellena el valor con los precios existentes:
-        # dept_a desde su valor habitual, dept_b desde el último precio usado.
+    def test_18_prices_panel_rules_every_open_request(self):
+        aseo.ensure_prices_keys(self.conn)
         prices = {r["department_id"]: r["price"] for r in aseo.department_prices(self.conn)}
-        self.assertEqual(prices[self.dept_a], 25000)
-        self.assertEqual(prices[self.dept_b], 19000)
-        self.assertEqual(self.request_for(auto_rid)["price"], 19000)
-        # Cambiar el valor actualiza los aseos abiertos y las reservas nuevas,
-        # pero respeta el precio fijado a mano.
-        changed = aseo.set_department_price(self.conn, self.dept_b, 30000)
-        self.assertGreaterEqual(changed, 1)
-        self.assertEqual(self.request_for(auto_rid)["price"], 30000)
-        self.assertEqual(self.request_for(auto_rid)["price_source"], "departamento")
-        self.assertEqual(self.request_for(manual_rid)["price"], 19000)
+        self.assertEqual(prices[self.dept_a], 25000)  # rellenado desde el valor habitual
+        a_rid = self.reserve(dept=self.dept_a, start=70)
+        b_rid = self.reserve(dept=self.dept_b, start=75)
+        self.assertEqual(self.request_for(a_rid)["price"], 25000)
+        # Una liquidación con otro gasto «Aseo» ya no cambia el precio: manda el panel.
+        reservation = dict(self.conn.execute(
+            "SELECT * FROM reservations WHERE id=%s", (a_rid,)).fetchone())
+        self.conn.rollback()
+        self.app["save_owner_liquidation"](
+            reservation, "Dueño", 10,
+            [{"code": "aseo", "concept": "Aseo", "amount": 40000}], "", {"aseo": 25000},
+        )
+        aseo.sync_requests(self.conn)
+        self.assertEqual(self.request_for(a_rid)["price"], 25000)
+        # Fijar el valor en el panel lo aplica a todos los aseos abiertos del
+        # departamento y a las reservas nuevas.
+        aseo.set_department_price(self.conn, self.dept_b, 30000)
+        self.assertEqual(self.request_for(b_rid)["price"], 30000)
         new = self.request_for(self.reserve(dept=self.dept_b, start=80))
         self.assertEqual((new["price"], new["price_source"]), (30000, "departamento"))
-        # El valor del departamento tiene prioridad sobre el valor habitual.
-        aseo.set_department_price(self.conn, self.dept_a, 27000)
-        self.assertEqual(self.request_for(self.reserve(start=85))["price"], 27000)
-        aseo.set_department_price(self.conn, self.dept_a, 25000)
+        # Todas las solicitudes abiertas coinciden con el panel.
+        prices = {r["department_id"]: r["price"] for r in aseo.department_prices(self.conn)}
+        for req in aseo.list_requests(self.conn):
+            if req["status"] in aseo.OPEN_REQUEST and not int(req["distributed"]):
+                self.assertEqual(req["price"], prices.get(req["department_id"]), req["id"])
         with self.assertRaises(aseo.AseoError):
             aseo.set_department_price(self.conn, self.dept_b, -5)
         self.assertGreaterEqual(self.scalar(
             "SELECT COUNT(*) FROM audit_log WHERE entity='department_price' AND entity_id=%s",
             (self.dept_b,)), 1)
 
-    def test_19_request_price_can_become_department_price(self):
+    def test_19_request_price_updates_the_panel(self):
         rid = self.reserve(dept=self.dept_b, start=90)
         other = self.reserve(dept=self.dept_b, start=95)
-        aseo.set_request_price(self.conn, self.request_for(rid)["id"], 32000, remember=True)
+        aseo.set_request_price(self.conn, self.request_for(rid)["id"], 32000)
         prices = {r["department_id"]: r["price"] for r in aseo.department_prices(self.conn)}
         self.assertEqual(prices[self.dept_b], 32000)
+        self.assertEqual(self.request_for(rid)["price"], 32000)
         self.assertEqual(self.request_for(other)["price"], 32000)
-        self.assertEqual(self.request_for(rid)["price_source"], "manual")
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_request_price(self.conn, self.request_for(rid)["id"], 0)
+
+    def test_21_migration_007_aligns_existing_requests(self):
+        # Base con la regla anterior: un precio a mano distinto del panel.
+        sql = (ROOT / "migrations" / "006_cleaning_prices_keys.sql").read_text(encoding="utf-8")
+        self.conn.execute(sql.replace("BEGIN;", "").replace("COMMIT;", ""))
+        self.conn.commit()
+        rid = self.reserve(dept=self.dept_a, start=110)
+        req = self.request_for(rid)
+        self.conn.execute("UPDATE cleaning_requests SET price=11000, price_source='manual' WHERE id=%s",
+                          (req["id"],))
+        self.conn.commit()
+        aseo.ensure_prices_keys(self.conn)  # detecta la regla anterior y aplica 007
+        self.assertEqual(self.request_for(rid)["price"], 25000)
+        self.assertEqual(self.request_for(rid)["price_source"], "departamento")
+        aseo.ensure_prices_keys(self.conn)  # idempotente
+        self.assertEqual(self.request_for(rid)["price"], 25000)
 
     # ----------------------------------------------------- llaves
     def test_20_keys_are_tracked_per_department(self):

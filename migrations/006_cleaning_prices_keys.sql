@@ -9,6 +9,8 @@
 --    cambio queda en audit_log (entity = 'department_keys').
 --
 -- No modifica las tablas ni los cálculos de liquidaciones: solo las lee.
+-- La migración 007 reemplaza la regla de precio: el panel «Precios» es la
+-- única fuente. Si se ejecuta este archivo a mano, ejecutar después el 007.
 -- El panel y el portal (aseo.ensure_prices_keys) aplican este esquema si
 -- falta, así que ejecutarlo a mano es opcional. Es idempotente.
 -- No usar el signo de porcentaje en este archivo: se ejecuta a través de

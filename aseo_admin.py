@@ -366,16 +366,13 @@ def _settings_section(req):
                                     value=int(req["price"] or 0), key=f"aseo_price_{req['id']}")
         with p2:
             if st.button("Fijar precio", key=f"aseo_price_set_{req['id']}", width="stretch"):
-                _run(aseo.set_request_price, "Precio actualizado.", req["id"], int(price),
-                     remember=st.session_state.get(f"aseo_price_remember_{req['id']}", True))
-        st.checkbox("Usar este valor también para los próximos aseos de este departamento",
-                    value=True, key=f"aseo_price_remember_{req['id']}")
-        if req["price_source"] == "manual" and req["status"] in aseo.OPEN_REQUEST:
-            if st.button("Volver al precio automático", key=f"aseo_price_auto_{req['id']}"):
-                _run(aseo.set_request_price, "Precio automático restablecido.", req["id"], None)
-        st.caption("El precio automático es el valor del aseo del departamento (vista "
-                   "«Precios»). Si el departamento no lo tiene, se usa el gasto «Aseo» de la "
-                   "liquidación de la reserva o el valor habitual de sus ajustes.")
+                _run(aseo.set_request_price, "Precio actualizado.", req["id"], int(price))
+        if req["status"] in aseo.OPEN_REQUEST:
+            st.caption("El precio lo manda la vista «Precios»: este valor se guarda como el "
+                       "valor del aseo del departamento y se aplica a todos sus aseos abiertos "
+                       "y a las reservas futuras.")
+        else:
+            st.caption("Aseo cerrado: el cambio corrige solo el precio de este aseo.")
         if req["status"] in aseo.OPEN_REQUEST:
             st.divider()
             d1, d2 = st.columns([2, 1], vertical_alignment="bottom")
@@ -838,10 +835,9 @@ def _prices_view():
         ("Sin valor", missing),
         ("Aseos abiertos sin precio", sum(int(r["open_without_price"]) for r in rows)),
     ], accent=True)
-    st.caption("Lo que se paga por el aseo de cada departamento. Cada reserva nueva toma este "
-               "valor automáticamente y los aseos abiertos se actualizan, salvo los que "
-               "tienen un precio fijado a mano o dinero ya distribuido. No cambia las "
-               "liquidaciones.")
+    st.caption("Lo que se paga por el aseo de cada departamento. Este valor manda: es el "
+               "precio de todas sus solicitudes de aseo abiertas y de cada reserva nueva. "
+               "Los aseos finalizados conservan su precio. No cambia las liquidaciones.")
     table = pd.DataFrame({
         "id": [r["department_id"] for r in rows],
         "Edificio": [r["condo"] or "" for r in rows],

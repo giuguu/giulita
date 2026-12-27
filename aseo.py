@@ -1009,34 +1009,33 @@ def update_request_details(conn, request_id, instructions, internal_notes):
             _audit(conn, "cleaning_request", req["id"], "notas_internas_editadas", {}, "admin")
 
 
-def set_request_price(conn, request_id, price, remember=False):
-    """Fija el precio a mano o, con None, vuelve al precio automático. Con
-    ``remember`` el valor queda además como precio del aseo del departamento
-    para las próximas reservas."""
-    if remember:
-        ensure_prices_keys(conn)
+def set_request_price(conn, request_id, price):
+    """Precio desde el detalle de una solicitud. El panel «Precios» manda:
+    en un aseo abierto el valor se guarda como precio del departamento y se
+    aplica a todos sus aseos abiertos y a las reservas futuras. En un aseo ya
+    finalizado solo corrige el precio de ese aseo (registro histórico)."""
+    if price is None or int(price) <= 0:
+        raise AseoError("Ingresa un precio mayor que cero.")
+    price = int(price)
+    ensure_prices_keys(conn)
     with _transaction(conn):
         req = _lock_request(conn, request_id)
-        if req["status"] in ("finalizada", "cancelada") and price is None:
-            raise AseoError("El precio de un aseo cerrado solo se puede fijar a mano.")
-        if price is None:
-            auto = _row(conn.execute(
-                "SELECT price, source FROM public.cleaning_price_for(%s, %s)",
-                (req["origin_reservation_id"], req["department_id"]),
-            ))
-            new_price, source = auto["price"], auto["source"]
-        else:
-            new_price, source = int(price), "manual"
-            if new_price < 0:
-                raise AseoError("El precio no puede ser negativo.")
+        if req["status"] == "cancelada":
+            raise AseoError("El aseo está cancelado.")
+        if req["status"] in OPEN_REQUEST:
+            _upsert_department_price(conn, req["department_id"], price, "admin")
+            current = _row(conn.execute("SELECT price FROM cleaning_requests WHERE id=%s",
+                                        (req["id"],)))
+            if current["price"] != price:
+                raise AseoError("Este aseo ya tiene dinero distribuido: ajusta primero la "
+                                "distribución del ingreso.")
+            return
         conn.execute(
-            "UPDATE cleaning_requests SET price=%s, price_source=%s WHERE id=%s",
-            (new_price, source, req["id"]),
+            "UPDATE cleaning_requests SET price=%s, price_source='manual' WHERE id=%s",
+            (price, req["id"]),
         )
         _audit(conn, "cleaning_request", req["id"], "precio_actualizado",
-               {"antes": req["price"], "ahora": new_price, "origen": source}, "admin")
-        if remember and price is not None and new_price > 0:
-            _upsert_department_price(conn, req["department_id"], new_price, "admin")
+               {"antes": req["price"], "ahora": price, "origen": "manual"}, "admin")
 
 
 def set_request_date(conn, request_id, service_date):
@@ -2012,19 +2011,33 @@ KEY_HOLDERS = {
 KEY_RETURN_PLACES = ("administracion", "conserjeria", "propietario", "huesped", "otro")
 
 
+PANEL_PRICES_SCHEMA = Path(__file__).resolve().parent / "migrations" / "007_prices_panel_rules.sql"
+
+
+def _apply_sql_file(conn, path):
+    sql = re.sub(r"^\s*(BEGIN|COMMIT);\s*$", "", path.read_text(encoding="utf-8"),
+                 flags=re.MULTILINE)
+    with _transaction(conn):
+        conn.execute(sql)
+
+
 def ensure_prices_keys(conn):
     """Crea las tablas de valor por departamento y de llaves si faltan
-    (migración 006). Al aplicarse rellena los precios que ya existen."""
+    (migración 006) y deja el panel «Precios» como única fuente del precio
+    (migración 007). Cada paso se aplica una sola vez."""
     row = _row(conn.execute("""
         SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
            AND to_regclass('public.department_keys') IS NOT NULL AS ready
     """))
-    if row and row["ready"]:
-        return
-    sql = re.sub(r"^\s*(BEGIN|COMMIT);\s*$", "",
-                 PRICES_KEYS_SCHEMA.read_text(encoding="utf-8"), flags=re.MULTILINE)
-    with _transaction(conn):
-        conn.execute(sql)
+    if not (row and row["ready"]):
+        _apply_sql_file(conn, PRICES_KEYS_SCHEMA)
+    row = _row(conn.execute("""
+        SELECT COALESCE(bool_or(position('owner_liquidations' in p.prosrc) > 0), FALSE) AS old_rule
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname='public' AND p.proname='cleaning_price_for'
+    """))
+    if row and row["old_rule"]:
+        _apply_sql_file(conn, PANEL_PRICES_SCHEMA)
 
 
 def department_prices(conn):
@@ -2043,15 +2056,14 @@ def department_prices(conn):
 
 
 def _refresh_department_requests(conn, department_id):
-    """Aplica el precio automático a los aseos abiertos del departamento que
-    no tienen precio fijado a mano ni dinero distribuido. Devuelve cuántos
+    """Deja los aseos abiertos del departamento con el valor del panel
+    «Precios» (salvo los que ya tienen dinero distribuido). Devuelve cuántos
     cambiaron. Debe llamarse dentro de una transacción."""
     rows = _rows(conn.execute("""
         SELECT cr.id, cr.price, cr.price_source, cp.price AS new_price, cp.source AS new_source
         FROM cleaning_requests cr
         CROSS JOIN LATERAL public.cleaning_price_for(cr.origin_reservation_id, cr.department_id) cp
         WHERE cr.department_id=%s AND cr.status IN ('abierta', 'en_proceso')
-          AND cr.price_source <> 'manual'
           AND NOT EXISTS (
               SELECT 1 FROM cleaning_earnings e
               JOIN cleaning_assignments a ON a.id=e.assignment_id
@@ -2095,8 +2107,8 @@ def _upsert_department_price(conn, department_id, price, actor):
 
 def set_department_price(conn, department_id, price, actor="admin"):
     """Fija el valor del aseo de un departamento (None o 0 lo quita). Las
-    reservas futuras lo toman solas y los aseos abiertos sin precio manual se
-    actualizan. Devuelve cuántas solicitudes cambiaron."""
+    reservas futuras lo toman solas y todos sus aseos abiertos pasan a ese
+    valor. Devuelve cuántas solicitudes cambiaron."""
     price = int(price) if price else None
     if price is not None and price < 0:
         raise AseoError("El valor del aseo no puede ser negativo.")
