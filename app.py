@@ -1293,6 +1293,11 @@ def reactivate_reservation(reservation_id):
         """, (int(reservation_id),))
         recompute_reservation(cur, reservation_id)
         conn.commit()
+    except psycopg2.errors.ExclusionViolation as exc:
+        conn.rollback()
+        raise ValueError(
+            "sus fechas ya están ocupadas por otra reserva vigente de este departamento."
+        ) from exc
     except Exception:
         conn.rollback()
         raise

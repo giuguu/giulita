@@ -2013,6 +2013,8 @@ KEY_RETURN_PLACES = ("administracion", "conserjeria", "propietario", "huesped", 
 
 PANEL_PRICES_SCHEMA = Path(__file__).resolve().parent / "migrations" / "007_prices_panel_rules.sql"
 PROTECTION_SCHEMA = Path(__file__).resolve().parent / "migrations" / "008_data_protection.sql"
+FREE_CANCELLED_SCHEMA = (Path(__file__).resolve().parent / "migrations"
+                         / "009_cancelled_reservations_free_dates.sql")
 
 # Confirmación de borrado (migración 008): solo una acción que la
 # administradora confirma en el panel la envía, dentro de su transacción.
@@ -2029,7 +2031,8 @@ def _apply_sql_file(conn, path):
 def ensure_prices_keys(conn):
     """Crea las tablas de valor por departamento y de llaves si faltan
     (migración 006), deja el panel «Precios» como única fuente del precio
-    (migración 007) y activa la protección contra borrados (migración 008).
+    (migración 007) activa la protección contra borrados (migración 008) y hace que las
+    reservas canceladas liberen sus fechas (migración 009).
     Cada paso se aplica una sola vez."""
     row = _row(conn.execute("""
         SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
@@ -2049,6 +2052,16 @@ def ensure_prices_keys(conn):
     ))
     if not (row and row["ready"]):
         _apply_sql_file(conn, PROTECTION_SCHEMA)
+    # Migración 009: la regla anti-cruce de reservas no debe contar las
+    # canceladas. Solo se aplica si la regla existe y aún las cuenta.
+    row = _row(conn.execute("""
+        SELECT position('Cancelada' in pg_get_constraintdef(c.oid)) = 0 AS counts_cancelled
+        FROM pg_constraint c
+        WHERE c.conrelid = 'public.reservations'::regclass
+          AND c.conname = 'reservations_no_overlap'
+    """))
+    if row and row["counts_cancelled"]:
+        _apply_sql_file(conn, FREE_CANCELLED_SCHEMA)
 
 
 def department_prices(conn):

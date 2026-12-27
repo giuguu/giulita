@@ -678,6 +678,46 @@ class AseoIntegrationTests(unittest.TestCase):
 
 
     # ----------------------------------------------------- protección de datos
+    def test_24_cancelled_reservation_frees_its_dates(self):
+        # Regla de producción: sin WHERE, contaba también las canceladas.
+        self.conn.execute("""
+            CREATE OR REPLACE FUNCTION test_fill_dates() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN
+                NEW.check_in_date := NEW.check_in::date;
+                NEW.check_out_date := NEW.check_out::date;
+                RETURN NEW; END $$;
+            DROP TRIGGER IF EXISTS test_fill_dates ON reservations;
+            CREATE TRIGGER test_fill_dates BEFORE INSERT OR UPDATE ON reservations
+                FOR EACH ROW EXECUTE FUNCTION test_fill_dates();
+            UPDATE reservations SET check_in = check_in;
+            ALTER TABLE reservations DROP CONSTRAINT IF EXISTS reservations_no_overlap;
+            ALTER TABLE reservations ADD CONSTRAINT reservations_no_overlap
+                EXCLUDE USING gist (department_id WITH =,
+                    daterange(check_in_date, check_out_date, '[)') WITH &&);
+        """)
+        self.conn.commit()
+        dept = self.dept_b
+        first = self.reserve(dept=dept, start=200, nights=8, guest="Cancelado")
+        self.app["cancel_reservation"](first, "prueba")
+        with self.assertRaises(ValueError):  # antes de la migración 009
+            self.reserve(dept=dept, start=204, nights=3, guest="Nuevo")
+        aseo.ensure_prices_keys(self.conn)  # aplica la migración 009
+        self.assertIn("Cancelada", self.scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conname='reservations_no_overlap'"))
+        second = self.reserve(dept=dept, start=204, nights=3, guest="Nuevo")
+        self.assertTrue(second)
+        # Dos reservas vigentes siguen sin poder cruzarse.
+        with self.assertRaises(ValueError):
+            self.reserve(dept=dept, start=205, nights=1, guest="Otro")
+        # Reactivar la cancelada, que ahora choca, se rechaza con un aviso claro.
+        with self.assertRaises(ValueError):
+            self.app["reactivate_reservation"](first)
+        self.assertEqual(self.scalar("SELECT status FROM reservations WHERE id=%s", (first,)),
+                         "Cancelada")
+        # Aplicarla de nuevo no hace nada.
+        aseo.ensure_prices_keys(self.conn)
+
     def test_22_data_cannot_be_deleted_or_reset_without_confirmation(self):
         aseo.ensure_prices_keys(self.conn)  # aplica la migración 008
         rid = self.reserve(dept=self.dept_b, start=120)
