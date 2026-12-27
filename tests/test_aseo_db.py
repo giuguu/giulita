@@ -555,16 +555,20 @@ class AseoIntegrationTests(unittest.TestCase):
         aseo.restore_request(self.conn, req["id"], self.w3)
         self.assertIn(req["id"], ids(self.w3))
 
-    def test_17_lists_ordered_nearest_first(self):
+    def test_17_lists_first_in_first_out(self):
         for start in (60, 50, 55):
             self.reserve(start=start)
-        board = [r["service_date"] for r in aseo.available_requests(self.conn, self.w2)]
+        board = [str(r["check_in"])[:10] for r in aseo.available_requests(self.conn, self.w2)]
         self.assertEqual(board, sorted(board))
-        dates = [r["service_date"] for r in aseo.list_requests(self.conn)]
-        upcoming = [d for d in dates if d >= TODAY]
-        past = [d for d in dates if d < TODAY]
-        self.assertEqual(dates, sorted(upcoming) + sorted(past, reverse=True))
-
+        rows = aseo.list_requests(self.conn)
+        n = sum(r["service_date"] >= TODAY for r in rows)
+        self.assertTrue(all(r["service_date"] >= TODAY for r in rows[:n]))
+        ins = [str(r["check_in"])[:10] for r in rows[:n] if r.get("check_in")]
+        self.assertEqual(ins, sorted(ins))
+        past = [r["service_date"] for r in rows[n:]]
+        self.assertEqual(past, sorted(past, reverse=True))
+        shown = aseo.fifo(list(reversed(rows)), TODAY)
+        self.assertEqual([r["id"] for r in shown][:n], [r["id"] for r in rows][:n])
 
 if __name__ == "__main__":
     unittest.main()

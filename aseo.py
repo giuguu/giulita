@@ -295,6 +295,20 @@ def chronological(rows, today, key="service_date"):
     return sorted(rows, key=orden)
 
 
+def fifo(rows, today, key="service_date"):
+    """Primero en entrar, primero en salir: lo de hoy en adelante va según la
+    fecha de ingreso del huésped (quien ingresa primero, primero); lo pasado
+    queda al final, del más reciente al más antiguo."""
+    def orden(row):
+        fecha = _as_date(row[key])
+        if fecha >= today:
+            ingreso = row.get("check_in")
+            ingreso = _as_date(str(ingreso)[:10]) if ingreso else fecha
+            return (0, ingreso.toordinal(), fecha.toordinal(), int(row.get("id") or 0))
+        return (1, -fecha.toordinal(), 0, 0)
+    return sorted(rows, key=orden)
+
+
 def my_assignment_groups(rows, today):
     """Agrupa las asignaciones de una trabajadora en las secciones de 'Mis aseos'."""
     groups = {
@@ -918,6 +932,8 @@ def list_requests(conn):
         FROM cleaning_requests cr
         LEFT JOIN reservations r ON r.id=cr.reservation_id
         ORDER BY (cr.service_date < {CL_TODAY}),
+                 CASE WHEN cr.service_date >= {CL_TODAY}
+                      THEN COALESCE(left(r.check_in, 10)::date, cr.service_date) END,
                  CASE WHEN cr.service_date >= {CL_TODAY} THEN cr.service_date END,
                  cr.service_date DESC, cr.id
     """))
@@ -1308,8 +1324,8 @@ def ensure_dismissals(conn):
 
 
 def available_requests(conn, worker_id, dismissed=False):
-    """Aseos con cupo libre que la trabajadora puede tomar, del más próximo al
-    más lejano. Con ``dismissed`` devuelve solo los que ella descartó (✗).
+    """Aseos con cupo libre que la trabajadora puede tomar, en orden de
+    llegada: primero los de los huéspedes que ingresan antes. Con ``dismissed`` devuelve solo los que ella descartó (✗).
 
     No incluye dirección ni instrucciones de acceso: se muestran solo tras la
     aprobación.
@@ -1317,9 +1333,9 @@ def available_requests(conn, worker_id, dismissed=False):
     ensure_dismissals(conn)
     dismissed_filter = "EXISTS" if dismissed else "NOT EXISTS"
     return _rows(conn.execute(f"""
-        SELECT cr.id, cr.condo_name, cr.department_name, cr.service_date,
-               cr.price, cr.slots, cr.instructions, cr.status,
-               r.check_out_time, r.guests,
+        SELECT cr.id, cr.origin_reservation_id, cr.condo_name, cr.department_name,
+               cr.service_date, cr.price, cr.slots, cr.instructions, cr.status,
+               r.check_in, r.check_out_time, r.guests,
                cr.slots - (
                    SELECT COUNT(*) FROM cleaning_assignments a
                    WHERE a.request_id=cr.id AND a.status IN ('pendiente', 'aprobada')
@@ -1345,7 +1361,8 @@ def available_requests(conn, worker_id, dismissed=False):
               SELECT 1 FROM cleaning_dismissals d
               WHERE d.request_id=cr.id AND d.worker_id=%s
           )
-        ORDER BY cr.service_date, cr.condo_name, cr.department_name
+        ORDER BY COALESCE(left(r.check_in, 10)::date, cr.service_date),
+                 cr.service_date, cr.id
     """, (int(worker_id), int(worker_id))))
 
 

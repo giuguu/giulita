@@ -128,6 +128,11 @@ class OrderTests(unittest.TestCase):
         self.assertEqual([r["service_date"].day for r in aseo.chronological(rows, TODAY)],
                          [27, 29, 30, 25, 20])
 
+    def test_fifo_first_check_in_first_then_recent_past(self):
+        rows = [{"id": i, "check_in": ci, "service_date": date(2026, 12, d)}
+                for i, (ci, d) in enumerate([("2026-12-26", 30), (None, 20), ("2026-12-20", 31),
+                                             ("2026-12-27", 28), ("2026-12-22", 25)])]
+        self.assertEqual([r["id"] for r in aseo.fifo(rows, TODAY)], [2, 0, 3, 4, 1])
 
 if __name__ == "__main__":
     unittest.main()

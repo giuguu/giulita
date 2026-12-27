@@ -38,34 +38,46 @@ ORANGE_BG = "#FFF1D6"
 RED = "#B32F49"
 RED_BG = "#FCE9ED"
 
-# Ancho máximo del portal: se ve como teléfono también en computador.
-PHONE_WIDTH = 480
+# Puntos de quiebre del diseño adaptable: celular, tablet y computador.
+MOBILE_MAX = 768
+DESKTOP_WIDTH = 1180
 
 st.markdown(
     f"""
     <style>
-    /* Formato de teléfono en cualquier pantalla: una sola columna angosta,
-       sin la barra superior de Streamlit, con la navegación abajo. */
+    /* Sin la barra superior de Streamlit (botón Deploy, menú ⋮). */
     [data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
     [data-testid="stSidebar"], [data-testid="stExpandSidebarButton"] {{ display: none !important; }}
     html, body, [data-testid="stApp"] {{ overflow-x: hidden; }}
     [data-testid="stMainBlockContainer"] {{
-        max-width: {PHONE_WIDTH}px; padding: 1.4rem 1rem 7rem !important;
+        max-width: {DESKTOP_WIDTH}px; padding: 4.6rem 2rem 3rem !important;
     }}
-    @media (min-width: {PHONE_WIDTH + 40}px) {{
-        [data-testid="stApp"] {{ background: #F1E4EB; }}
-        [data-testid="stMain"] > div {{ background: {PINK_SOFT}; }}
-        [data-testid="stMainBlockContainer"] {{
-            background: {PINK_SOFT}; min-height: 100vh;
-            box-shadow: 0 0 0 1px {LINE}, 0 20px 60px rgba(74,20,52,.10);
-        }}
+    @media (max-width: {MOBILE_MAX}px) {{
+        [data-testid="stMainBlockContainer"] {{ padding: 1.2rem .9rem 7rem !important; }}
     }}
-    /* Que nada se salga del ancho del teléfono. */
     [data-testid="stMainBlockContainer"] * {{ max-width: 100%; }}
+    /* Tarjetas en cuadrícula: 1 columna en celular, 2 en tablet, 3 en computador. */
+    [class*="st-key-grid_"] {{
+        display: grid !important; gap: 1rem;
+        grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+        align-items: start;
+    }}
+    [class*="st-key-grid_"] > div {{ width: 100% !important; min-width: 0; }}
+    @media (max-width: 720px) {{
+        [class*="st-key-grid_"] {{ grid-template-columns: minmax(0, 1fr); }}
+    }}
     [data-baseweb="tab-list"] {{ flex-wrap: wrap; gap: 2px 4px; }}
     [data-baseweb="tab-list"] button {{ padding-left: 8px; padding-right: 8px; }}
     [data-testid="stButtonGroup"] > div {{ flex-wrap: wrap; gap: 6px; }}
     [data-testid="stButtonGroup"] button {{ border-radius: 999px !important; border: 1px solid {LINE} !important; }}
+    /* Formularios y detalle: columna cómoda de leer en pantallas grandes. */
+    .st-key-card_login, .st-key-card_first_password, .st-key-card_profile,
+    [class*="st-key-detail_wrap"] {{ max-width: 760px; margin-left: auto; margin-right: auto; width: 100%; }}
+    .p-login-hero {{ max-width: 760px; margin-left: auto !important; margin-right: auto !important; }}
+    @media (min-width: {MOBILE_MAX + 1}px) {{
+        .st-key-card_login, .st-key-card_first_password {{ padding: 18px 20px !important; }}
+        .p-metrics {{ grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }}
+    }}
     [data-testid="stMarkdownContainer"]:has(> div:last-child:not(.p-section)) {{ margin-bottom: 0; }}
     [class*="st-key-card_"] {{ background: #FFFFFF; }}
     .stButton button, .stFormSubmitButton button {{ min-height: 46px; font-weight: 600; }}
@@ -129,28 +141,42 @@ st.markdown(
     .pill.danger {{ color: {RED}; background: {RED_BG}; }}
     .stars {{ color: {FUCHSIA}; font-size: 1.15rem; letter-spacing: 2px; }}
 
-    /* Barra de navegación inferior (siempre visible, del ancho del teléfono). */
+    /* Navegación: barra superior en tablet y computador, barra inferior en celular. */
     .st-key-bottom_nav {{
-            display: flex !important; position: fixed; bottom: 0;
-            left: 50%; transform: translateX(-50%); width: min(100%, {PHONE_WIDTH}px);
-            z-index: 999990; background: #FFFFFF; border-top: 1px solid {LINE};
+        display: flex !important; position: fixed; top: 0; left: 0; right: 0;
+        z-index: 999990; background: #FFFFFF; border-bottom: 1px solid {LINE};
+        box-shadow: 0 4px 18px rgba(74, 20, 52, .06);
+        padding: 8px max(16px, calc((100% - {DESKTOP_WIDTH}px) / 2 + 2rem));
+        gap: 4px !important; justify-content: flex-start; flex-wrap: nowrap;
+    }}
+    .st-key-bottom_nav > div {{ width: auto !important; min-width: 0; }}
+    .st-key-bottom_nav a {{
+        align-items: center; gap: 6px; padding: 8px 14px !important;
+        margin: 0 !important; border-radius: 999px;
+    }}
+    .st-key-bottom_nav a span[data-testid="stIconMaterial"] {{ font-size: 1.25rem; margin: 0 !important; color: {MUTED}; }}
+    .st-key-bottom_nav a p {{ font-size: .95rem !important; font-weight: 600; color: {MUTED}; white-space: nowrap; }}
+    .st-key-bottom_nav a[aria-current="page"] {{ background: {PINK_LIGHT}; }}
+    .st-key-bottom_nav a[aria-current="page"] p,
+    .st-key-bottom_nav a[aria-current="page"] span[data-testid="stIconMaterial"] {{ color: {FUCHSIA_DARK}; }}
+    @media (max-width: {MOBILE_MAX}px) {{
+        .st-key-bottom_nav {{
+            top: auto; bottom: 0; border-bottom: 0; border-top: 1px solid {LINE};
             box-shadow: 0 -4px 18px rgba(74, 20, 52, .08);
             padding: 5px 4px calc(6px + env(safe-area-inset-bottom));
-            gap: 0 !important; justify-content: space-around; flex-wrap: nowrap;
+            gap: 0 !important; justify-content: space-around;
         }}
-        .st-key-bottom_nav > div {{ flex: 1 1 0; min-width: 0; width: auto !important; }}
+        .st-key-bottom_nav > div {{ flex: 1 1 0; }}
         .st-key-bottom_nav a {{
-            flex-direction: column; align-items: center; justify-content: center;
-            gap: 1px; padding: 5px 0 !important; margin: 0 !important; border-radius: 10px;
+            flex-direction: column; justify-content: center; gap: 1px;
+            padding: 5px 0 !important; border-radius: 10px;
         }}
-        .st-key-bottom_nav a span[data-testid="stIconMaterial"] {{ font-size: 1.45rem; margin: 0 !important; color: {MUTED}; }}
+        .st-key-bottom_nav a span[data-testid="stIconMaterial"] {{ font-size: 1.45rem; }}
         .st-key-bottom_nav a p {{
-            font-size: .66rem !important; font-weight: 600; line-height: 1.15; color: {MUTED};
-            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+            font-size: .66rem !important; line-height: 1.15;
+            overflow: hidden; text-overflow: ellipsis; max-width: 100%;
         }}
-        .st-key-bottom_nav a[aria-current="page"] {{ background: {PINK_LIGHT}; }}
-        .st-key-bottom_nav a[aria-current="page"] p,
-        .st-key-bottom_nav a[aria-current="page"] span[data-testid="stIconMaterial"] {{ color: {FUCHSIA_DARK}; }}
+    }}
 
     @media (max-width: 640px) {{
         .p-hero h1 {{ font-size: 1.4rem; }}
@@ -268,7 +294,7 @@ def page_login():
                                      placeholder="Ej.: maria")
             password = st.text_input("Contraseña", type="password", autocomplete="current-password",
                                      icon=":material/lock:")
-            remember = st.checkbox("Mantener la sesión iniciada en este teléfono", value=True,
+            remember = st.checkbox("Mantener la sesión iniciada en este dispositivo", value=True,
                                    help="No la marques en un dispositivo compartido.")
             sent = st.form_submit_button("Ingresar", type="primary", width="stretch")
         if sent:
@@ -282,8 +308,8 @@ def page_login():
                 if remember:
                     st.session_state["portal_cookie"] = token
                 st.rerun()
-        st.caption("¿Olvidaste tu contraseña? Pide a la administración que la restablezca.")
-    st.caption("Acceso exclusivo para el personal de aseo autorizado.")
+        st.caption("¿Olvidaste tu contraseña? Pide a la administración que la restablezca.  \n"
+                   "Acceso exclusivo para el personal de aseo autorizado.")
 
 
 def page_first_password():
@@ -355,7 +381,7 @@ def _cookie_script(token, max_age):
 
 
 def bottom_nav():
-    """Barra inferior para celulares (en escritorio se usa el menú superior)."""
+    """Navegación del portal: arriba en tablet y computador, abajo en celular."""
     with st.container(key="bottom_nav", horizontal=True):
         for key, label in (("inicio", "Inicio"), ("disponibles", "Disponibles"),
                            ("mis", "Mis aseos"), ("ingresos", "Ingresos"),
@@ -423,55 +449,56 @@ def page_disponibles():
     if not rows:
         st.info("No hay aseos disponibles en este momento. Vuelve a revisar más tarde.")
     else:
-        st.caption("Ordenados del más próximo al más lejano. ✓ para tomarlo, "
-                   "✗ para quitarlo de tu lista.")
-    for row in rows:
-        with st.container(border=True, key=f"card_av_{row['id']}"):
-            free = int(row["free_slots"])
-            slots_text = (
-                "1 cupo" if int(row["slots"]) == 1
-                else f"{free} de {int(row['slots'])} cupos libres"
-            )
-            st.markdown(
-                f"""
-                <div class="job-head">
-                    <div>
-                        <div class="job-title">{esc(row['department_name'])}</div>
-                        <div class="job-place">{esc(row['condo_name'])}</div>
+        st.caption("En orden de llegada: primero los huéspedes que ingresan antes. "
+                   "✓ para tomarlo, ✗ para quitarlo de tu lista.")
+    with st.container(key="grid_av"):
+        for row in rows:
+            with st.container(border=True, key=f"card_av_{row['id']}"):
+                free = int(row["free_slots"])
+                slots_text = (
+                    "1 cupo" if int(row["slots"]) == 1
+                    else f"{free} de {int(row['slots'])} cupos libres"
+                )
+                st.markdown(
+                    f"""
+                    <div class="job-head">
+                        <div>
+                            <div class="job-title">{esc(row['department_name'])}</div>
+                            <div class="job-place">{esc(row['condo_name'])}</div>
+                        </div>
+                        <div class="job-price">{esc(aseo.money(row['price']))}</div>
                     </div>
-                    <div class="job-price">{esc(aseo.money(row['price']))}</div>
-                </div>
-                <div class="job-date">{esc(aseo.fecha_larga(row['service_date']).capitalize())}</div>
-                {facts([
-                    ("Salida del huésped", row.get("check_out_time") or "11:00"),
-                    ("Huéspedes", row.get("guests")),
-                    ("Próximo ingreso", aseo.fecha_corta(row["next_check_in"]) if row.get("next_check_in") else "Sin reserva próxima"),
-                    ("Cupos", slots_text),
-                ])}
-                {instructions_box("Instrucciones", row.get("instructions"))}
-                """,
-                unsafe_allow_html=True,
-            )
-            with st.container(horizontal=True, key=f"av_actions_{row['id']}"):
-                take = st.button("Tomar aseo", key=f"take_{row['id']}", type="primary",
-                                 icon=":material/check:", width="stretch")
-                skip = st.button("No", key=f"skip_{row['id']}", icon=":material/close:",
-                                 width="stretch", help="Quitar de mi lista")
-            if take:
-                try:
+                    <div class="job-date">{esc(aseo.fecha_larga(row['service_date']).capitalize())}</div>
+                    {facts([
+                        ("Salida del huésped", row.get("check_out_time") or "11:00"),
+                        ("Huéspedes", row.get("guests")),
+                        ("Próximo ingreso", aseo.fecha_corta(row["next_check_in"]) if row.get("next_check_in") else "Sin reserva próxima"),
+                        ("Cupos", slots_text),
+                    ])}
+                    {instructions_box("Instrucciones", row.get("instructions"))}
+                    """,
+                    unsafe_allow_html=True,
+                )
+                with st.container(horizontal=True, key=f"av_actions_{row['id']}"):
+                    take = st.button("Tomar aseo", key=f"take_{row['id']}", type="primary",
+                                     icon=":material/check:", width="stretch")
+                    skip = st.button("No", key=f"skip_{row['id']}", icon=":material/close:",
+                                     width="stretch", help="Quitar de mi lista")
+                if take:
+                    try:
+                        with conexion() as conn:
+                            aid = aseo.take_request(conn, row["id"], WORKER["id"])
+                    except aseo.AseoError as exc:
+                        st.error(str(exc))
+                    else:
+                        open_detail(aid)
+                        st.toast("¡Listo! Quedó pendiente de aprobación.")
+                        st.switch_page(PAGES["mis"])
+                if skip:
                     with conexion() as conn:
-                        aid = aseo.take_request(conn, row["id"], WORKER["id"])
-                except aseo.AseoError as exc:
-                    st.error(str(exc))
-                else:
-                    open_detail(aid)
-                    st.toast("¡Listo! Quedó pendiente de aprobación.")
-                    st.switch_page(PAGES["mis"])
-            if skip:
-                with conexion() as conn:
-                    aseo.dismiss_request(conn, row["id"], WORKER["id"])
-                st.toast("Lo quitaste de tu lista. Puedes recuperarlo abajo.")
-                st.rerun()
+                        aseo.dismiss_request(conn, row["id"], WORKER["id"])
+                    st.toast("Lo quitaste de tu lista. Puedes recuperarlo abajo.")
+                    st.rerun()
     if hidden:
         with st.expander(f"Aseos que quitaste de tu lista ({len(hidden)})"):
             for row in hidden:
@@ -524,7 +551,8 @@ def my_card(row, prefix):
 def page_mis_aseos():
     detail = current_detail()
     if detail:
-        assignment_detail(int(detail))
+        with st.container(key="detail_wrap"):
+            assignment_detail(int(detail))
         return
     st.markdown('<div class="p-hero"><h1>Mis aseos</h1>'
                 "<p>Tus postulaciones, aseos aprobados y el registro de cada servicio.</p></div>",
@@ -540,8 +568,9 @@ def page_mis_aseos():
     items = groups[choice]
     if not items:
         st.info("No hay aseos en esta sección.")
-    for row in items:
-        my_card(row, f"mis_{choice[:4]}")
+    with st.container(key="grid_mis"):
+        for row in items:
+            my_card(row, f"mis_{choice[:4]}")
 
 
 def assignment_detail(assignment_id):
@@ -840,31 +869,32 @@ def page_ingresos():
     section("Historial")
     if not rows:
         st.info("Aún no tienes montos asignados. Aparecen cuando la administración define el pago de un aseo.")
-    for row in rows:
-        if row["request_status"] == "finalizada":
-            label, css = ("Pagado", "ok") if row["payment_id"] else ("Pendiente de pago", "warn")
-        elif row["request_status"] == "cancelada":
-            label, css = "Aseo cancelado", "danger"
-        else:
-            label, css = "Por realizar", ""
-        with st.container(border=True, key=f"card_inc_{row['earning_id']}"):
-            st.markdown(
-                f"""
-                <div class="job-head">
-                    <div>
-                        <div class="job-title">{esc(row['department_name'])}</div>
-                        <div class="job-place">{esc(row['condo_name'])} · {esc(aseo.fecha_corta(row['service_date']))}</div>
+    with st.container(key="grid_inc"):
+        for row in rows:
+            if row["request_status"] == "finalizada":
+                label, css = ("Pagado", "ok") if row["payment_id"] else ("Pendiente de pago", "warn")
+            elif row["request_status"] == "cancelada":
+                label, css = "Aseo cancelado", "danger"
+            else:
+                label, css = "Por realizar", ""
+            with st.container(border=True, key=f"card_inc_{row['earning_id']}"):
+                st.markdown(
+                    f"""
+                    <div class="job-head">
+                        <div>
+                            <div class="job-title">{esc(row['department_name'])}</div>
+                            <div class="job-place">{esc(row['condo_name'])} · {esc(aseo.fecha_corta(row['service_date']))}</div>
+                        </div>
+                        <span class="pill {css}">{esc(label)}</span>
                     </div>
-                    <span class="pill {css}">{esc(label)}</span>
-                </div>
-                {facts([
-                    ("Precio del servicio", aseo.money(row['price'])),
-                    ("Te corresponde", aseo.money(row['amount'])),
-                    ("Pagado el", aseo.fecha_hora(row['paid_on']) if row.get('paid_on') else None),
-                ])}
-                """,
-                unsafe_allow_html=True,
-            )
+                    {facts([
+                        ("Precio del servicio", aseo.money(row['price'])),
+                        ("Te corresponde", aseo.money(row['amount'])),
+                        ("Pagado el", aseo.fecha_hora(row['paid_on']) if row.get('paid_on') else None),
+                    ])}
+                    """,
+                    unsafe_allow_html=True,
+                )
 
 
 # =========================================================
@@ -882,23 +912,24 @@ def page_calificaciones():
         return
     avg = sum(int(r["score"]) for r in rows) / len(rows)
     metrics([("Promedio", f"{avg:.1f} / 5"), ("Evaluaciones", len(rows))], accent_first=True)
-    for i, row in enumerate(rows):
-        with st.container(border=True, key=f"card_rate_{i}"):
-            st.markdown(
-                f"""
-                <div class="job-head">
-                    <div>
-                        <div class="job-title">{esc(row['department_name'])}</div>
-                        <div class="job-place">{esc(row['condo_name'])} · {esc(aseo.fecha_corta(row['service_date']))}</div>
+    with st.container(key="grid_rate"):
+        for i, row in enumerate(rows):
+            with st.container(border=True, key=f"card_rate_{i}"):
+                st.markdown(
+                    f"""
+                    <div class="job-head">
+                        <div>
+                            <div class="job-title">{esc(row['department_name'])}</div>
+                            <div class="job-place">{esc(row['condo_name'])} · {esc(aseo.fecha_corta(row['service_date']))}</div>
+                        </div>
+                        {stars(row['score'])}
                     </div>
-                    {stars(row['score'])}
-                </div>
-                {instructions_box("Aspectos positivos", row.get("positives"))}
-                {instructions_box("Aspectos por mejorar", row.get("improvements"))}
-                {instructions_box("Observaciones", row.get("observations"))}
-                """,
-                unsafe_allow_html=True,
-            )
+                    {instructions_box("Aspectos positivos", row.get("positives"))}
+                    {instructions_box("Aspectos por mejorar", row.get("improvements"))}
+                    {instructions_box("Observaciones", row.get("observations"))}
+                    """,
+                    unsafe_allow_html=True,
+                )
 
 
 # =========================================================

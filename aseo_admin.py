@@ -153,7 +153,7 @@ def _requests_view():
     with c3:
         only_upcoming = st.toggle("Desde hoy", value=True, key="aseo_upcoming")
     base = upcoming if only_upcoming and choice not in ("Vencidas sin asignar", "Finalizadas") else rows
-    base = aseo.chronological(base, today)
+    base = aseo.fifo(base, today)
     needle = search.strip().casefold()
     shown = [
         r for r in base
