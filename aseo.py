@@ -1341,7 +1341,7 @@ def available_requests(conn, worker_id, dismissed=False):
     return _rows(conn.execute(f"""
         SELECT cr.id, cr.origin_reservation_id, cr.condo_name, cr.department_name,
                cr.service_date, cr.price, cr.slots, cr.instructions, cr.status,
-               r.check_in, r.check_out_time, r.guests,
+               r.check_in, r.check_in_time, r.check_out_time, r.guests,
                cr.slots - (
                    SELECT COUNT(*) FROM cleaning_assignments a
                    WHERE a.request_id=cr.id AND a.status IN ('pendiente', 'aprobada')
@@ -1478,7 +1478,7 @@ _MY_ASSIGNMENTS = """
            cr.id AS request_id, cr.condo_name, cr.department_name,
            cr.service_date, cr.price, cr.status AS request_status,
            cr.instructions, cr.slots, cr.cancel_reason AS request_cancel_reason,
-           cr.schedule_changed_at, r.check_out_time, r.guests,
+           cr.schedule_changed_at, r.check_in, r.check_in_time, r.check_out_time, r.guests,
            CASE WHEN a.status='aprobada' THEN (
                SELECT string_agg(w2.full_name, ', ' ORDER BY a2.slot_number)
                FROM cleaning_assignments a2
@@ -1796,10 +1796,11 @@ def worker_ratings(conn, worker_id):
     return _rows(conn.execute("""
         SELECT rt.score, rt.observations, rt.positives, rt.improvements,
                rt.created_at, rt.updated_at,
-               cr.condo_name, cr.department_name, cr.service_date
+               cr.condo_name, cr.department_name, cr.service_date, r.check_in
         FROM cleaning_ratings rt
         JOIN cleaning_assignments a ON a.id=rt.assignment_id
         JOIN cleaning_requests cr ON cr.id=a.request_id
+        LEFT JOIN reservations r ON r.id=cr.reservation_id
         WHERE a.worker_id=%s
         ORDER BY cr.service_date DESC, rt.id DESC
     """, (int(worker_id),)))
@@ -1871,10 +1872,11 @@ def worker_earnings(conn, worker_id):
                p.paid_on, p.method AS payment_method, p.reference AS payment_reference,
                a.id AS assignment_id, cr.id AS request_id, cr.price,
                cr.status AS request_status, cr.service_date, cr.condo_name,
-               cr.department_name, cr.finished_at
+               cr.department_name, cr.finished_at, r.check_in
         FROM cleaning_earnings e
         JOIN cleaning_assignments a ON a.id=e.assignment_id
         JOIN cleaning_requests cr ON cr.id=a.request_id
+        LEFT JOIN reservations r ON r.id=cr.reservation_id
         LEFT JOIN cleaning_worker_payments p ON p.id=e.payment_id
         WHERE a.worker_id=%s
         ORDER BY cr.service_date DESC, e.id DESC
