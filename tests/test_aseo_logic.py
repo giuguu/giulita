@@ -1,0 +1,124 @@
+"""Funciones puras del módulo de aseo (sin base de datos ni Streamlit)."""
+
+import sys
+import unittest
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import aseo  # noqa: E402
+
+TODAY = date(2026, 12, 27)
+
+
+def req(**kw):
+    base = {"status": "abierta", "slots": 1, "pending_count": 0,
+            "approved_count": 0, "rejected_count": 0, "service_date": "2026-12-30"}
+    base.update(kw)
+    return base
+
+
+class PasswordTests(unittest.TestCase):
+    def test_hash_roundtrip_and_salt(self):
+        h1 = aseo.hash_password("clave123456", iterations=1000)
+        h2 = aseo.hash_password("clave123456", iterations=1000)
+        self.assertNotEqual(h1, h2)
+        self.assertTrue(aseo.verify_password("clave123456", h1))
+        self.assertFalse(aseo.verify_password("clave123457", h1))
+        self.assertFalse(aseo.verify_password("x", "basura"))
+
+    def test_strength_rules(self):
+        for bad in ("corta1", "sololetrasaqui", "1234567890", "ana12345678"):
+            with self.assertRaises(aseo.AseoError):
+                aseo.validate_password(bad, "ana")
+        self.assertEqual(aseo.validate_password("limpieza2026", "ana"), "limpieza2026")
+
+    def test_username(self):
+        self.assertEqual(aseo.normalize_username("  Ana.Perez "), "ana.perez")
+        for bad in ("ab", "con espacio", "ñandú", "x" * 41):
+            with self.assertRaises(aseo.AseoError):
+                aseo.normalize_username(bad)
+
+
+class MoneyTests(unittest.TestCase):
+    def test_split_exact_when_100(self):
+        self.assertEqual(aseo.split_by_percent(25000, [50, 50]), [12500, 12500])
+        self.assertEqual(sum(aseo.split_by_percent(25001, [50, 50])), 25001)
+        self.assertEqual(sum(aseo.split_by_percent(10000, [33.33, 66.67])), 10000)
+
+    def test_split_never_exceeds(self):
+        self.assertLessEqual(sum(aseo.split_by_percent(9999, [40, 40])), 9999)
+        with self.assertRaises(aseo.AseoError):
+            aseo.split_by_percent(1000, [60, 50])
+        with self.assertRaises(aseo.AseoError):
+            aseo.split_by_percent(None, [100])
+
+    def test_validate_distribution(self):
+        self.assertEqual(aseo.validate_distribution(100, [60, 40]), [60, 40])
+        with self.assertRaises(aseo.AseoError):
+            aseo.validate_distribution(100, [60, 41])
+        with self.assertRaises(aseo.AseoError):
+            aseo.validate_distribution(100, [-1])
+        with self.assertRaises(aseo.AseoError):
+            aseo.validate_distribution(None, [0])
+
+    def test_income_summary(self):
+        rows = [
+            {"amount": 10000, "request_status": "finalizada", "payment_id": 1},
+            {"amount": 8000, "request_status": "finalizada", "payment_id": None},
+            {"amount": 5000, "request_status": "abierta", "payment_id": None},
+            {"amount": 3000, "request_status": "cancelada", "payment_id": None},
+        ]
+        self.assertEqual(aseo.income_summary(rows), {
+            "services_done": 2, "generated": 18000, "pending": 8000,
+            "paid": 10000, "upcoming": 5000,
+        })
+
+
+class StateTests(unittest.TestCase):
+    def test_states(self):
+        self.assertEqual(aseo.request_state(req(), TODAY)[0], "Disponible")
+        self.assertEqual(aseo.request_state(req(pending_count=1), TODAY)[0],
+                         "Pendiente de aprobación")
+        self.assertEqual(aseo.request_state(req(approved_count=1), TODAY)[0], "Asignada")
+        self.assertEqual(aseo.request_state(req(slots=2, approved_count=1), TODAY)[0],
+                         "Cupo disponible")
+        self.assertEqual(aseo.request_state(req(service_date="2026-12-01"), TODAY)[0],
+                         "Vencida sin asignar")
+        self.assertEqual(aseo.request_state(req(status="cancelada"), TODAY)[0], "Cancelada")
+
+    def test_admin_filters(self):
+        free = req()
+        taken = req(pending_count=1)
+        self.assertTrue(aseo.matches_admin_filter(free, "Disponibles", TODAY))
+        self.assertFalse(aseo.matches_admin_filter(taken, "Disponibles", TODAY))
+        self.assertTrue(aseo.matches_admin_filter(taken, "Tomadas", TODAY))
+        self.assertTrue(aseo.matches_admin_filter(taken, "Pendientes de aprobación", TODAY))
+        self.assertTrue(aseo.matches_admin_filter(req(rejected_count=1), "Rechazadas", TODAY))
+
+    def test_my_groups(self):
+        rows = [
+            {"assignment_status": "pendiente", "request_status": "abierta",
+             "service_date": "2026-12-30"},
+            {"assignment_status": "aprobada", "request_status": "abierta",
+             "service_date": "2026-12-29", "started_at": None, "finished_at": None},
+            {"assignment_status": "aprobada", "request_status": "en_proceso",
+             "service_date": "2026-12-27", "started_at": "x", "finished_at": None},
+            {"assignment_status": "aprobada", "request_status": "finalizada",
+             "service_date": "2026-12-20", "started_at": "x", "finished_at": "y"},
+            {"assignment_status": "rechazada", "request_status": "abierta",
+             "service_date": "2026-12-30"},
+        ]
+        groups = aseo.my_assignment_groups(rows, TODAY)
+        self.assertEqual(len(groups["Pendientes de aprobación"]), 1)
+        self.assertEqual(len(groups["Próximos aseos"]), 1)
+        self.assertEqual(len(groups["En proceso"]), 1)
+        self.assertEqual(len(groups["Finalizados"]), 1)
+        self.assertEqual(len(groups["Historial"]), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

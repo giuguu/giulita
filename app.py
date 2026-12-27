@@ -36,6 +36,7 @@ from logic import (
     season_price_for,
     validate_bank_details,
 )
+import aseo_admin
 
 LOGGER = logging.getLogger("arriendos")
 
@@ -1336,7 +1337,7 @@ def get_checklist(reservation_id):
 def set_page(page, reservation_id=None):
     st.session_state.page = page
     if page in ("Inicio", "Reservas", "Calendario", "Departamentos",
-                "Propietarios", "Reportes", "Liquidaciones"):
+                "Propietarios", "Reportes", "Liquidaciones", "Aseos"):
         # Los accesos directos desde Detalle no deben volver accidentalmente a Inicio.
         st.session_state.nav_choice = page
     if reservation_id is not None:
@@ -1514,6 +1515,7 @@ pages = [
     "Propietarios",
     "Reportes",
     "Liquidaciones",
+    "Aseos",
 ]
 
 NAV_ICONS = {
@@ -1524,6 +1526,7 @@ NAV_ICONS = {
     "Propietarios": "group",
     "Reportes": "bar_chart",
     "Liquidaciones": "receipt_long",
+    "Aseos": "cleaning_services",
 }
 
 
@@ -5211,6 +5214,11 @@ elif st.session_state.page == "Liquidaciones":
 
 elif st.session_state.page == "Detalle":
     page_detalle()
+
+elif st.session_state.page == "Aseos":
+    # Módulo de personal de aseo (aseo_admin.py). Usa la misma portada y
+    # cifras del panel; no modifica ninguna otra sección.
+    aseo_admin.render(db_connection, page_section_header, _metric_grid)
 
 else:
     st.session_state.page = "Inicio"

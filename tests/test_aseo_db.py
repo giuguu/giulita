@@ -1,0 +1,521 @@
+"""Pruebas de integración del módulo de aseo contra PostgreSQL real.
+
+Crea una base desechable, aplica el esquema base, las migraciones 001, 002 y
+003, y ejercita las funciones REALES de reservas y liquidaciones de app.py
+(extraídas del AST, sin levantar Streamlit) junto con aseo.py.
+
+Se omite si no está definida ASEO_TEST_DATABASE_URL, por ejemplo:
+
+    ASEO_TEST_DATABASE_URL="host=localhost port=54329 user=postgres sslmode=require"
+
+NUNCA apuntar esta variable a la base de producción: el test crea y borra
+bases de datos.
+"""
+
+import ast
+import json
+import os
+import sys
+import threading
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import psycopg2
+from psycopg2.extras import DictCursor
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import aseo  # noqa: E402
+import logic  # noqa: E402
+
+BASE_DSN = os.environ.get("ASEO_TEST_DATABASE_URL", "")
+DB_NAME = f"aseo_test_{os.getpid()}"
+TODAY = datetime.now(ZoneInfo("America/Santiago")).date()
+
+APP_FUNCTIONS = {
+    "recompute_reservation", "save_reservation", "cancel_reservation",
+    "reactivate_reservation", "delete_reservation", "save_owner_liquidation",
+    "STATUS_CANCELLED",
+}
+
+
+class Cur:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql, params=None):
+        self._cur.execute(sql.replace("?", "%s"), params or ())
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+
+class Conn:
+    """Misma interfaz que PgConnection de app.py."""
+
+    def __init__(self, dsn):
+        self._conn = psycopg2.connect(dsn)
+
+    def cursor(self):
+        return Cur(self._conn.cursor(cursor_factory=DictCursor))
+
+    def execute(self, sql, params=None):
+        return self.cursor().execute(sql, params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+def load_app_functions(dsn):
+    tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
+    body = []
+    for node in tree.body:
+        name = getattr(node, "name", None)
+        if isinstance(node, ast.Assign):
+            name = getattr(node.targets[0], "id", None)
+        if name in APP_FUNCTIONS:
+            if isinstance(node, ast.FunctionDef):
+                node.decorator_list = []
+            body.append(node)
+    ns = {
+        "psycopg2": psycopg2, "json": json, "date": date,
+        "db": lambda: Conn(dsn), "today_cl": lambda: TODAY,
+        "payment_status": logic.payment_status,
+        "calculate_owner_liquidation": logic.calculate_owner_liquidation,
+        "money": logic.money,
+    }
+    exec(compile(ast.Module(body, []), "app.py", "exec"), ns)
+    return ns
+
+
+@unittest.skipUnless(BASE_DSN, "Define ASEO_TEST_DATABASE_URL para las pruebas de integración")
+class AseoIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        admin = psycopg2.connect(BASE_DSN + " dbname=postgres")
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            cur.execute(f"DROP DATABASE IF EXISTS {DB_NAME}")
+            cur.execute(f"CREATE DATABASE {DB_NAME}")
+        admin.close()
+        cls.dsn = BASE_DSN + f" dbname={DB_NAME}"
+        raw = psycopg2.connect(cls.dsn)
+        raw.autocommit = True
+        with raw.cursor() as cur:
+            for path in (
+                ROOT / "tests" / "fixtures" / "base_schema.sql",
+                ROOT / "migrations" / "001_improvements.sql",
+                ROOT / "migrations" / "002_owner_bank_details.sql",
+                ROOT / "migrations" / "003_cleaning_staff.sql",
+                ROOT / "migrations" / "003_cleaning_staff.sql",  # idempotente
+            ):
+                cur.execute(path.read_text(encoding="utf-8"))
+            cur.execute("""
+                INSERT INTO departments (condo, name, capacity) VALUES
+                    ('Edificio Mar', '101', 4), ('Edificio Mar', '202', 2)
+                RETURNING id
+            """)
+            cls.dept_a, cls.dept_b = [r[0] for r in cur.fetchall()]
+            cur.execute("""
+                UPDATE departments
+                SET address='Av. Costanera 123', access_instructions='Llaves en conserjería'
+                WHERE id=%s
+            """, (cls.dept_a,))
+            cur.execute("""
+                INSERT INTO owner_liquidation_settings (department_id, usual_costs)
+                VALUES (%s, '{"aseo": 25000, "sabanas": 8000}'::jsonb)
+            """, (cls.dept_a,))
+        raw.close()
+        cls.app = load_app_functions(cls.dsn)
+        cls.conn = Conn(cls.dsn)
+        cls.w1 = aseo.create_worker(cls.conn, "Ana Pérez", "ana", "limpieza2026", "ana@correo.cl")
+        cls.w2 = aseo.create_worker(cls.conn, "Berta Soto", "berta", "limpieza2027")
+        cls.w3 = aseo.create_worker(cls.conn, "Carla Ruiz", "carla", "limpieza2028")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.conn.close()
+        admin = psycopg2.connect(BASE_DSN + " dbname=postgres")
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            cur.execute(f"DROP DATABASE IF EXISTS {DB_NAME} WITH (FORCE)")
+        admin.close()
+
+    # ----------------------------------------------------- utilidades
+    def reserve(self, dept=None, start=3, nights=2, guest="Huésped"):
+        ci = TODAY + timedelta(days=start)
+        return self.app["save_reservation"](
+            dept or self.dept_a, guest, "", ci, "15:00", ci + timedelta(days=nights),
+            "11:00", 2, 50000, 30,
+        )
+
+    def request_for(self, rid):
+        return dict(self.conn.execute(
+            "SELECT * FROM cleaning_requests WHERE origin_reservation_id=%s", (rid,)
+        ).fetchone())
+
+    def scalar(self, sql, params=()):
+        value = self.conn.execute(sql, params).fetchone()[0]
+        self.conn.rollback()
+        return value
+
+    def complete_logs(self, aid, worker):
+        aseo.save_general_log(self.conn, aid, worker, activities=["Baño completo"],
+                              compliance="Completo")
+        aseo.save_windows_log(self.conn, aid, worker, windows_cleaned="Sí", windows_count=4)
+        aseo.save_laundry_log(self.conn, aid, worker, handled=True, sheets_removed=True,
+                              sheet_sets_removed=2, sheet_sets_delivered=2,
+                              sheet_sets_to_laundry=2, towels_removed=4,
+                              towels_delivered=4)
+
+    # ----------------------------------------------------- 1, 13: una solicitud por reserva
+    def test_01_reservation_creates_exactly_one_request(self):
+        rid = self.reserve(start=5)
+        req = self.request_for(rid)
+        self.assertEqual(req["service_date"], TODAY + timedelta(days=7))  # check-out
+        self.assertEqual(req["price"], 25000)
+        self.assertEqual(req["price_source"], "departamento")
+        # Editar la reserva varias veces no duplica la solicitud.
+        for price in (60000, 70000):
+            self.app["save_reservation"](
+                self.dept_a, "Huésped", "", TODAY + timedelta(days=5), "15:00",
+                TODAY + timedelta(days=7), "11:00", 2, price, 30, None, rid,
+            )
+        aseo.sync_requests(self.conn)
+        aseo.sync_requests(self.conn)
+        self.assertEqual(self.scalar(
+            "SELECT COUNT(*) FROM cleaning_requests WHERE origin_reservation_id=%s", (rid,)
+        ), 1)
+        # La base impide una segunda solicitud para la misma reserva.
+        with self.assertRaises(psycopg2.errors.UniqueViolation):
+            self.conn.execute("""
+                INSERT INTO cleaning_requests (origin_reservation_id, service_date)
+                VALUES (%s, CURRENT_DATE)
+            """, (rid,))
+        self.conn.rollback()
+
+    def test_02_department_without_price_is_not_invented(self):
+        rid = self.reserve(dept=self.dept_b, start=4)
+        req = self.request_for(rid)
+        self.assertIsNone(req["price"])
+        self.assertEqual(req["price_source"], "sin_precio")
+
+    def test_03_price_from_saved_liquidation(self):
+        rid = self.reserve(start=30)
+        reservation = dict(self.conn.execute(
+            "SELECT * FROM reservations WHERE id=%s", (rid,)
+        ).fetchone())
+        self.conn.rollback()
+        self.app["save_owner_liquidation"](
+            reservation, "Dueño", 10,
+            [{"code": "aseo", "concept": "Aseo", "amount": 32000}], "", {"aseo": 25000},
+        )
+        aseo.sync_requests(self.conn)
+        req = self.request_for(rid)
+        self.assertEqual((req["price"], req["price_source"]), (32000, "liquidacion"))
+        # La liquidación quedó guardada igual que siempre.
+        self.assertEqual(self.scalar(
+            "SELECT expenses_total FROM owner_liquidations WHERE reservation_id=%s", (rid,)
+        ), 32000)
+
+    # ----------------------------------------------------- 2, 3, 4, 6
+    def test_04_take_hides_from_others_and_approve(self):
+        rid = self.reserve(start=8)
+        req = self.request_for(rid)
+        ids = lambda w: {r["id"] for r in aseo.available_requests(self.conn, w)}
+        self.assertIn(req["id"], ids(self.w1))
+        self.assertIn(req["id"], ids(self.w2))
+        aid = aseo.take_request(self.conn, req["id"], self.w1)
+        self.assertNotIn(req["id"], ids(self.w2))  # último cupo ocupado
+        self.assertNotIn(req["id"], ids(self.w1))
+        mine = [r for r in aseo.my_assignments(self.conn, self.w1) if r["assignment_id"] == aid]
+        self.assertEqual(mine[0]["assignment_status"], "pendiente")
+        self.assertIsNotNone(mine[0]["taken_at"])
+        with self.assertRaises(aseo.AseoError):
+            aseo.take_request(self.conn, req["id"], self.w2)
+        aseo.approve_assignment(self.conn, aid, "Confirmada")
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_assignments WHERE id=%s", (aid,)
+        ), "aprobada")
+        # Solo tras aprobar se ven los datos de acceso.
+        detail = aseo.get_my_assignment(self.conn, aid, self.w1)
+        self.assertEqual(detail["access_instructions"], "Llaves en conserjería")
+        self.assertIsNone(aseo.get_my_assignment(self.conn, aid, self.w2))
+
+    # ----------------------------------------------------- 5
+    def test_05_concurrent_take_single_slot(self):
+        rid = self.reserve(start=11)
+        req_id = self.request_for(rid)["id"]
+        barrier = threading.Barrier(3)
+        results = []
+
+        def worker(wid):
+            conn = Conn(self.dsn)
+            try:
+                barrier.wait()
+                results.append(("ok", aseo.take_request(conn, req_id, wid)))
+            except aseo.AseoError as exc:
+                results.append(("error", str(exc)))
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=worker, args=(w,)) for w in (self.w1, self.w2, self.w3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sum(1 for r in results if r[0] == "ok"), 1, results)
+        self.assertEqual(self.scalar("""
+            SELECT COUNT(*) FROM cleaning_assignments
+            WHERE request_id=%s AND status IN ('pendiente', 'aprobada')
+        """, (req_id,)), 1)
+
+    def test_06_db_blocks_more_workers_than_slots(self):
+        rid = self.reserve(start=14)
+        req_id = self.request_for(rid)["id"]
+        aseo.take_request(self.conn, req_id, self.w1)
+        with self.assertRaises(psycopg2.errors.UniqueViolation):
+            self.conn.execute("""
+                INSERT INTO cleaning_assignments (request_id, worker_id, slot_number)
+                VALUES (%s, %s, 1)
+            """, (req_id, self.w2))
+        self.conn.rollback()
+        with self.assertRaises(psycopg2.errors.CheckViolation):
+            self.conn.execute("""
+                INSERT INTO cleaning_assignments (request_id, worker_id, slot_number)
+                VALUES (%s, %s, 2)
+            """, (req_id, self.w2))
+        self.conn.rollback()
+
+    # ----------------------------------------------------- 7, 8
+    def test_07_two_slots_and_rejection_frees_slot(self):
+        rid = self.reserve(start=17)
+        req_id = self.request_for(rid)["id"]
+        a1 = aseo.take_request(self.conn, req_id, self.w1)
+        aseo.approve_assignment(self.conn, a1)
+        aseo.set_request_slots(self.conn, req_id, 2)
+        # La primera trabajadora conserva su asignación.
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_assignments WHERE id=%s", (a1,)), "aprobada")
+        a2 = aseo.take_request(self.conn, req_id, self.w2)
+        self.assertEqual(self.scalar(
+            "SELECT slot_number FROM cleaning_assignments WHERE id=%s", (a2,)), 2)
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_request_slots(self.conn, req_id, 1)  # cupo 2 ocupado
+        aseo.reject_assignment(self.conn, a2, "Otra fecha")
+        a3 = aseo.take_request(self.conn, req_id, self.w3)  # cupo liberado
+        self.assertEqual(self.scalar(
+            "SELECT slot_number FROM cleaning_assignments WHERE id=%s", (a3,)), 2)
+        with self.assertRaises(aseo.AseoError):  # rechazada no puede volver a tomar
+            aseo.take_request(self.conn, req_id, self.w2)
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_assignments WHERE id=%s", (a2,)), "rechazada")
+        aseo.approve_assignment(self.conn, a3)
+        self.assertEqual(self.scalar(
+            "SELECT COUNT(*) FROM cleaning_requests WHERE origin_reservation_id=%s", (rid,)), 1)
+        partners = {r["assignment_id"]: r["partners"] for r in aseo.my_assignments(self.conn, self.w1)}
+        self.assertEqual(partners[a1], "Carla Ruiz")
+
+    # ----------------------------------------------------- 9, 10, 11, 12
+    def test_08_logs_ratings_and_income_split(self):
+        rid = self.reserve(start=20)
+        req_id = self.request_for(rid)["id"]
+        aseo.set_request_slots(self.conn, req_id, 2)
+        a1 = aseo.take_request(self.conn, req_id, self.w1)
+        a2 = aseo.take_request(self.conn, req_id, self.w2)
+        aseo.approve_assignment(self.conn, a1)
+        aseo.approve_assignment(self.conn, a2)
+
+        with self.assertRaises(aseo.AseoError):  # faltan secciones
+            aseo.finish_service(self.conn, a1, self.w1, "Completado")
+        with self.assertRaises(aseo.AseoError):  # no puede escribir en el de otra
+            aseo.save_general_log(self.conn, a2, self.w1, activities=["Baño completo"],
+                                  compliance="Completo")
+        self.complete_logs(a1, self.w1)
+        aseo.save_general_log(self.conn, a2, self.w2, activities=["Cocina y loza"],
+                              compliance="Parcial", problems="Falta detergente")
+        aseo.save_windows_log(self.conn, a2, self.w2, windows_cleaned="No me correspondía")
+        aseo.save_laundry_log(self.conn, a2, self.w2, handled=False)
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_requests WHERE id=%s", (req_id,)), "en_proceso")
+
+        logs1, logs2 = aseo.get_logs(self.conn, a1), aseo.get_logs(self.conn, a2)
+        self.assertEqual(logs1["general"]["activities"], ["Baño completo"])
+        self.assertEqual(logs2["general"]["activities"], ["Cocina y loza"])
+        self.assertEqual(logs1["windows"]["windows_count"], 4)
+        self.assertEqual(logs2["windows"]["windows_cleaned"], "No me correspondía")
+        self.assertEqual(logs1["laundry"]["sheet_sets_to_laundry"], 2)
+        self.assertFalse(logs2["laundry"]["handled"])
+
+        aseo.finish_service(self.conn, a1, self.w1, "Completado")
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_requests WHERE id=%s", (req_id,)), "en_proceso")
+        with self.assertRaises(aseo.AseoError):  # registro cerrado
+            aseo.save_general_log(self.conn, a1, self.w1, activities=["Baño completo"],
+                                  compliance="Completo")
+        aseo.finish_service(self.conn, a2, self.w2, "Completado con observaciones")
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_requests WHERE id=%s", (req_id,)), "finalizada")
+        # Dos trabajadoras: no hay reparto automático, lo define la administración.
+        self.assertEqual(self.scalar("""
+            SELECT COUNT(*) FROM cleaning_earnings e
+            JOIN cleaning_assignments a ON a.id=e.assignment_id WHERE a.request_id=%s
+        """, (req_id,)), 0)
+
+        # Calificaciones individuales.
+        aseo.save_rating(self.conn, a1, 5, positives="Muy prolija")
+        aseo.save_rating(self.conn, a2, 3, improvements="Revisar cocina")
+        self.assertEqual([r["score"] for r in aseo.worker_ratings(self.conn, self.w1)
+                          if r["service_date"] == TODAY + timedelta(days=22)], [5])
+        self.assertEqual([r["score"] for r in aseo.worker_ratings(self.conn, self.w2)
+                          if r["service_date"] == TODAY + timedelta(days=22)], [3])
+
+        # Distribución: nunca supera el precio (25.000) y no se duplica.
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_distribution(self.conn, req_id, [
+                {"assignment_id": a1, "amount": 15000}, {"assignment_id": a2, "amount": 15000}])
+        with self.assertRaises(psycopg2.errors.CheckViolation):
+            self.conn.execute(
+                "INSERT INTO cleaning_earnings (assignment_id, amount) VALUES (%s, 30000)", (a1,))
+        self.conn.rollback()
+        amounts = aseo.split_by_percent(25000, [60, 40])
+        aseo.set_distribution(self.conn, req_id, [
+            {"assignment_id": a1, "amount": amounts[0], "percent": 60},
+            {"assignment_id": a2, "amount": amounts[1], "percent": 40}])
+        # Invertir el reparto funciona (rebajas antes que aumentos).
+        aseo.set_distribution(self.conn, req_id, [
+            {"assignment_id": a1, "amount": 10000}, {"assignment_id": a2, "amount": 15000}])
+        with self.assertRaises(aseo.AseoError):  # precio menor que lo distribuido
+            aseo.set_request_price(self.conn, req_id, 20000)
+
+        rows1 = [r for r in aseo.worker_earnings(self.conn, self.w1) if r["request_id"] == req_id]
+        self.assertEqual(rows1[0]["amount"], 10000)
+        pay = aseo.record_worker_payment(self.conn, self.w1, [rows1[0]["earning_id"]], TODAY)
+        with self.assertRaises(aseo.AseoError):  # monto pagado no cambia
+            aseo.set_distribution(self.conn, req_id, [{"assignment_id": a1, "amount": 9000}])
+        summary = aseo.income_summary(aseo.worker_earnings(self.conn, self.w1))
+        self.assertGreaterEqual(summary["paid"], 10000)
+        aseo.void_worker_payment(self.conn, pay, "Error de transferencia")
+        rows1 = [r for r in aseo.worker_earnings(self.conn, self.w1) if r["request_id"] == req_id]
+        self.assertIsNone(rows1[0]["payment_id"])
+        self.assertIsNotNone(self.scalar(
+            "SELECT voided_at FROM cleaning_worker_payments WHERE id=%s", (pay,)))
+
+    def test_09_single_worker_gets_full_price_automatically(self):
+        rid = self.reserve(start=23)
+        req_id = self.request_for(rid)["id"]
+        aid = aseo.take_request(self.conn, req_id, self.w3)
+        aseo.approve_assignment(self.conn, aid)
+        aseo.start_service(self.conn, aid, self.w3)
+        self.complete_logs(aid, self.w3)
+        aseo.finish_service(self.conn, aid, self.w3, "Completado")
+        self.assertEqual(self.scalar(
+            "SELECT amount FROM cleaning_earnings WHERE assignment_id=%s", (aid,)), 25000)
+
+    # ----------------------------------------------------- 14: historial y cambios de reserva
+    def test_10_reservation_changes_keep_history(self):
+        rid = self.reserve(start=26)
+        req = self.request_for(rid)
+        aid = aseo.take_request(self.conn, req["id"], self.w1)
+        # Cambio de fecha.
+        self.app["save_reservation"](
+            self.dept_a, "Huésped", "", TODAY + timedelta(days=26), "15:00",
+            TODAY + timedelta(days=29), "11:00", 2, 50000, 30, None, rid,
+        )
+        req = self.request_for(rid)
+        self.assertEqual(req["service_date"], TODAY + timedelta(days=29))
+        self.assertIsNotNone(req["schedule_changed_at"])
+        # Cancelación y reactivación.
+        self.app["cancel_reservation"](rid, "No viajó")
+        self.assertEqual(self.request_for(rid)["status"], "cancelada")
+        self.assertNotIn(req["id"], {r["id"] for r in aseo.available_requests(self.conn, self.w2)})
+        self.app["reactivate_reservation"](rid)
+        self.assertEqual(self.request_for(rid)["status"], "abierta")
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_assignments WHERE id=%s", (aid,)), "pendiente")
+        actions = [h["action"] for h in aseo.request_history(self.conn, req["id"])]
+        for expected in ("creada", "tomada", "fecha_cambiada", "cancelada", "reabierta"):
+            self.assertIn(expected, actions)
+
+    def test_11_deleting_reservation_keeps_request(self):
+        rid = self.reserve(start=40)
+        req_id = self.request_for(rid)["id"]
+        self.app["delete_reservation"](rid)  # el flujo original sigue funcionando
+        req = dict(self.conn.execute(
+            "SELECT * FROM cleaning_requests WHERE id=%s", (req_id,)).fetchone())
+        self.conn.rollback()
+        self.assertIsNone(req["reservation_id"])
+        self.assertEqual(req["origin_reservation_id"], rid)
+        self.assertEqual((req["status"], req["cancel_reason"]), ("cancelada", "Reserva eliminada"))
+
+    def test_12_cancel_assignment_frees_slot_and_keeps_record(self):
+        rid = self.reserve(start=44)
+        req_id = self.request_for(rid)["id"]
+        aid = aseo.take_request(self.conn, req_id, self.w1)
+        aseo.approve_assignment(self.conn, aid)
+        aseo.cancel_assignment(self.conn, aid, "Cambio de turno")
+        self.assertIn(req_id, {r["id"] for r in aseo.available_requests(self.conn, self.w2)})
+        self.assertEqual(self.scalar(
+            "SELECT cancel_reason FROM cleaning_assignments WHERE id=%s", (aid,)), "Cambio de turno")
+
+    # ----------------------------------------------------- autenticación y cuentas
+    def test_13_authentication_sessions_and_lockout(self):
+        wid = aseo.create_worker(self.conn, "Dora Lagos", "dora", "segura12345")
+        worker, token = aseo.authenticate(self.conn, "Dora", "segura12345")
+        self.assertEqual(worker["id"], wid)
+        self.assertTrue(worker["must_change_password"])
+        self.assertNotIn("password_hash", worker)
+        self.assertEqual(aseo.worker_from_session(self.conn, token)["id"], wid)
+        stored = self.scalar("SELECT password_hash FROM cleaning_workers WHERE id=%s", (wid,))
+        self.assertTrue(stored.startswith("pbkdf2_sha256$"))
+        self.assertNotIn("segura12345", stored)
+        aseo.change_own_password(self.conn, wid, "segura12345", "nuevaClave99", keep_token=token)
+        self.assertIsNotNone(aseo.worker_from_session(self.conn, token))
+        for _ in range(aseo.MAX_FAILED_ATTEMPTS):
+            with self.assertRaises(aseo.AuthError):
+                aseo.authenticate(self.conn, "dora", "incorrecta123")
+        with self.assertRaises(aseo.AuthError):  # bloqueada aunque la clave sea correcta
+            aseo.authenticate(self.conn, "dora", "nuevaClave99")
+        self.conn.execute("UPDATE cleaning_workers SET locked_until=NULL WHERE id=%s", (wid,))
+        self.conn.commit()
+        aseo.set_worker_active(self.conn, wid, False)
+        self.assertIsNone(aseo.worker_from_session(self.conn, token))
+        with self.assertRaises(aseo.AuthError):
+            aseo.authenticate(self.conn, "dora", "nuevaClave99")
+        # Su historial se conserva.
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM cleaning_workers WHERE id=%s", (wid,)), 1)
+        aseo.logout(self.conn, token)
+
+    def test_14_workers_cannot_touch_others(self):
+        rid = self.reserve(start=47)
+        req_id = self.request_for(rid)["id"]
+        aid = aseo.take_request(self.conn, req_id, self.w1)
+        with self.assertRaises(aseo.AseoError):
+            aseo.withdraw_assignment(self.conn, aid, self.w2)
+        with self.assertRaises(aseo.AseoError):  # aún no aprobada
+            aseo.start_service(self.conn, aid, self.w1)
+        aseo.withdraw_assignment(self.conn, aid, self.w1)
+        self.assertEqual(self.scalar(
+            "SELECT status FROM cleaning_assignments WHERE id=%s", (aid,)), "retirada")
+
+
+if __name__ == "__main__":
+    unittest.main()

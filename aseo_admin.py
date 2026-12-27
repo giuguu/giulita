@@ -1,0 +1,806 @@
+"""Sección "Aseos" del panel de administración.
+
+app.py la llama desde su router con sus propios componentes visuales (portada
+y cifras), de modo que la sección nueva usa exactamente el mismo estilo sin
+modificar ninguna pantalla existente. Toda la lógica vive en aseo.py.
+"""
+
+from datetime import timedelta
+from html import escape
+
+import streamlit as st
+
+import aseo
+
+STATE_REQUEST = "aseo_selected_request"
+STATE_WORKER = "aseo_selected_worker"
+
+ACTION_LABELS = {
+    "creada": "Solicitud creada desde la reserva",
+    "tomada": "Cupo tomado",
+    "postulacion_aprobada": "Postulación aprobada",
+    "postulacion_rechazada": "Postulación rechazada",
+    "postulacion_retirada": "Postulación retirada por la trabajadora",
+    "postulacion_cancelada": "Postulación cancelada",
+    "asignacion_cancelada": "Asignación cancelada",
+    "segundo_cupo_habilitado": "Segundo cupo habilitado",
+    "segundo_cupo_retirado": "Segundo cupo retirado",
+    "fecha_cambiada": "Fecha cambiada",
+    "departamento_cambiado": "Departamento cambiado",
+    "precio_actualizado": "Precio actualizado",
+    "instrucciones_editadas": "Instrucciones editadas",
+    "notas_internas_editadas": "Notas internas editadas",
+    "cancelada": "Solicitud cancelada",
+    "reabierta": "Solicitud reabierta",
+    "aviso": "Aviso",
+    "servicio_iniciado": "Servicio iniciado",
+    "registro_limpieza_general": "Registro de limpieza general",
+    "registro_ventanas": "Registro de ventanas",
+    "registro_lavanderia": "Registro de sábanas y lavandería",
+    "servicio_finalizado": "Servicio finalizado por la trabajadora",
+    "finalizada": "Aseo finalizado",
+    "calificacion_registrada": "Calificación registrada",
+    "calificacion_editada": "Calificación modificada",
+    "distribucion_ingresos": "Distribución del ingreso",
+    "ingreso_asignado": "Ingreso asignado",
+    "cuenta_creada": "Cuenta creada",
+    "cuenta_editada": "Datos editados",
+    "cuenta_activada": "Cuenta activada",
+    "cuenta_desactivada": "Cuenta desactivada",
+    "contrasena_restablecida": "Contraseña restablecida",
+    "contrasena_cambiada": "Contraseña cambiada por la trabajadora",
+    "bloqueo_temporal": "Bloqueo temporal por intentos fallidos",
+    "pago_registrado": "Pago registrado",
+    "pago_anulado": "Pago anulado",
+}
+
+
+def esc(value):
+    return escape("" if value is None else str(value))
+
+
+def _section(title, note=""):
+    note_html = f'<span class="section-note">{esc(note)}</span>' if note else ""
+    st.markdown(f'<div class="section-title">{esc(title)}{note_html}</div>',
+                unsafe_allow_html=True)
+
+
+def _box(rows):
+    body = "".join(
+        f'<div class="detail-label">{esc(k)}</div><div class="detail-value">{esc(v)}</div><br>'
+        for k, v in rows if v not in (None, "")
+    )
+    st.markdown(f'<div class="detail-box">{body[:-4] if body.endswith("<br>") else body}</div>',
+                unsafe_allow_html=True)
+
+
+def _run(action, success, *args, **kwargs):
+    """Ejecuta una acción con una conexión nueva y muestra el resultado."""
+    try:
+        with _CTX["db"]() as conn:
+            result = action(conn, *args, **kwargs)
+    except aseo.AseoError as exc:
+        st.error(str(exc))
+        return None
+    st.toast(success)
+    st.rerun()
+    return result
+
+
+_CTX = {}
+
+
+def render(db_connection, header, metric_grid):
+    """Punto de entrada llamado por app.py."""
+    _CTX.update(db=db_connection, metric_grid=metric_grid)
+    header(
+        "Aseos",
+        "Solicitudes generadas desde las reservas, personal de aseo, registros e ingresos.",
+    )
+    with db_connection() as conn:
+        ready = aseo.module_ready(conn)
+    if not ready:
+        st.warning(
+            "El módulo de aseo aún no está instalado en la base de datos. Ejecuta "
+            "migrations/003_cleaning_staff.sql en el editor SQL de Supabase y recarga."
+        )
+        return
+    if "aseo_view" not in st.session_state:
+        st.session_state.aseo_view = "Solicitudes"
+    view = st.segmented_control(
+        "Vista de aseos", ["Solicitudes", "Trabajadoras", "Pagos al personal"],
+        key="aseo_view", label_visibility="collapsed",
+    )
+    if view == "Trabajadoras":
+        _workers_view()
+    elif view == "Pagos al personal":
+        _payments_view()
+    else:
+        _requests_view()
+
+
+# =========================================================
+# SOLICITUDES
+# =========================================================
+
+def _requests_view():
+    selected = st.session_state.get(STATE_REQUEST)
+    if selected:
+        _request_detail(int(selected))
+        return
+    today = aseo.today_cl()
+    with _CTX["db"]() as conn:
+        try:
+            aseo.sync_requests(conn, today - timedelta(days=1))
+        except Exception:  # la reconciliación nunca debe impedir ver la lista
+            pass
+        rows = aseo.list_requests(conn)
+    upcoming = [r for r in rows if aseo._as_date(r["service_date"]) >= today]
+    month = [r for r in rows if r["status"] == "finalizada"
+             and r["finished_at"] and r["finished_at"].date().replace(day=1) == today.replace(day=1)]
+    _CTX["metric_grid"]([
+        ("Disponibles", sum(aseo.matches_admin_filter(r, "Disponibles", today) for r in rows)),
+        ("Por aprobar", sum(int(r["pending_count"]) for r in rows if r["status"] in aseo.OPEN_REQUEST)),
+        ("En proceso", sum(r["status"] == "en_proceso" for r in rows)),
+        ("Finalizados este mes", len(month)),
+    ], accent=True)
+
+    c1, c2, c3 = st.columns([2, 2, 1.2])
+    with c1:
+        choice = st.selectbox("Estado", aseo.ADMIN_FILTERS, key="aseo_filter")
+    with c2:
+        search = st.text_input("Buscar departamento, edificio o trabajadora", key="aseo_search")
+    with c3:
+        only_upcoming = st.toggle("Desde hoy", value=True, key="aseo_upcoming")
+    base = upcoming if only_upcoming and choice not in ("Vencidas sin asignar", "Finalizadas") else rows
+    if only_upcoming:
+        base = sorted(base, key=lambda r: (str(r["service_date"]), r["id"]))
+    needle = search.strip().casefold()
+    shown = [
+        r for r in base
+        if aseo.matches_admin_filter(r, choice, today)
+        and (not needle or needle in " ".join(
+            str(r.get(k) or "") for k in ("condo_name", "department_name", "active_workers")
+        ).casefold())
+    ]
+    st.caption(f"{len(shown)} solicitudes. Cada reserva genera una sola solicitud; "
+               "el aseo se programa para el día de salida.")
+    if not shown:
+        st.info("No hay solicitudes para este filtro.")
+    for r in shown[:150]:
+        label, css = aseo.request_state(r, today)
+        active = int(r["pending_count"]) + int(r["approved_count"])
+        col1, col2 = st.columns([5, 1], vertical_alignment="center")
+        with col1:
+            st.markdown(
+                f"""
+                <div class="detail-box compact">
+                    <div class="row-head">
+                        <span class="row-name">{esc(r['condo_name'])} · {esc(r['department_name'])}</span>
+                        <span class="status-pill {css}">{esc(label)}</span>
+                    </div>
+                    <div class="row-meta">
+                        {esc(aseo.fecha_larga(r['service_date']).capitalize())} ·
+                        Precio <b>{esc(aseo.money(r['price']))}</b> ·
+                        Cupos <b>{active}/{int(r['slots'])}</b>
+                    </div>
+                    <div class="row-meta">{esc(r['active_workers'] or 'Sin trabajadoras')}
+                        {f" · {int(r['pending_count'])} por aprobar" if int(r['pending_count']) else ""}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with col2:
+            if st.button("Gestionar", key=f"aseo_open_{r['id']}", width="stretch"):
+                st.session_state[STATE_REQUEST] = int(r["id"])
+                st.rerun()
+
+
+def _request_detail(request_id):
+    today = aseo.today_cl()
+    with _CTX["db"]() as conn:
+        req = aseo.get_request(conn, request_id)
+        assignments = aseo.request_assignments(conn, request_id) if req else []
+        history = aseo.request_history(conn, request_id) if req else []
+        logs = {a["id"]: aseo.get_logs(conn, a["id"]) for a in assignments if a["status"] == "aprobada"}
+        workers = {w["id"]: w["full_name"] for w in aseo.list_workers(conn)}
+    if st.button("← Volver a solicitudes"):
+        st.session_state.pop(STATE_REQUEST, None)
+        st.rerun()
+    if not req:
+        st.error("La solicitud no existe.")
+        return
+    label, css = aseo.request_state(req, today)
+    st.markdown(
+        f"""<div class="reservation-heading">
+            <span class="reservation-heading-guest">{esc(req['condo_name'])} · {esc(req['department_name'])}</span>
+            <span class="reservation-heading-place">Aseo N.º {req['id']}</span>
+            <span class="status-pill {css}">{esc(label)}</span>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+    if req["status"] == "cancelada":
+        st.warning(f"Solicitud cancelada: {req['cancel_reason'] or 'sin detalle'}.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        _box([
+            ("Fecha del aseo", aseo.fecha_larga(req["service_date"]).capitalize()
+             + (" (fijada a mano)" if req["service_date_manual"] else " (salida del huésped)")),
+            ("Precio del servicio", aseo.money(req["price"])),
+            ("Origen del precio", aseo.PRICE_SOURCE_LABELS.get(req["price_source"])),
+            ("Cupos", f"{int(req['pending_count']) + int(req['approved_count'])} ocupados de {req['slots']}"),
+            ("Distribuido a trabajadoras", aseo.money(req["distributed"])),
+        ])
+    with c2:
+        reservation = (
+            f"N.º {req['origin_reservation_id']} · {req['guest']} · "
+            f"{aseo.fecha_hora(req['check_in'])} → {aseo.fecha_hora(req['check_out'])}"
+            if req.get("guest") is not None else
+            f"N.º {req['origin_reservation_id']} (eliminada)"
+        )
+        _box([
+            ("Reserva asociada", reservation),
+            ("Estado de la reserva", req.get("reservation_status")),
+            ("Salida del huésped", req.get("check_out_time")),
+            ("Próximo ingreso", aseo.fecha_larga(req["next_check_in"]) if req.get("next_check_in") else "Sin reserva próxima"),
+            ("Dirección", req.get("address")),
+        ])
+    if req.get("guest") is not None:
+        st.button("Abrir la reserva", key=f"aseo_res_{req['id']}",
+                  on_click=_open_reservation, args=(req["reservation_id"],))
+
+    _slots_section(req, assignments)
+    _applications_history(assignments)
+    _settings_section(req)
+    approved = [a for a in assignments if a["status"] == "aprobada"]
+    if approved:
+        _logs_section(approved, logs)
+        _ratings_section(approved)
+        _distribution_section(req, approved)
+    _history_section(history, workers)
+    _danger_section(req)
+
+
+def _open_reservation(reservation_id):
+    st.session_state.page = "Detalle"
+    st.session_state.selected_reservation = reservation_id
+
+
+def _slots_section(req, assignments):
+    _section("Cupos y postulaciones")
+    active = {a["slot_number"]: a for a in assignments if a["status"] in aseo.ACTIVE_ASSIGNMENT}
+    is_open = req["status"] in aseo.OPEN_REQUEST
+    for slot in range(1, int(req["slots"]) + 1):
+        a = active.get(slot)
+        with st.container(border=True, key=f"card_slot_{req['id']}_{slot}"):
+            if not a:
+                st.markdown(f"**Cupo {slot}** · <span class='status-pill'>Libre</span>",
+                            unsafe_allow_html=True)
+                st.caption("Visible para las trabajadoras en Aseos disponibles."
+                           if is_open else "La solicitud no está abierta.")
+                continue
+            pill = "ok" if a["status"] == "aprobada" else "warn"
+            st.markdown(
+                f"**Cupo {slot}** · {esc(a['full_name'])} (@{esc(a['username'])}) "
+                f"<span class='status-pill {pill}'>{esc(aseo.ASSIGNMENT_STATUS_LABELS[a['status']])}</span>",
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"Tomado el {aseo.fecha_hora(a['taken_at'])}"
+                + (f" · Revisado el {aseo.fecha_hora(a['decided_at'])}" if a["decided_at"] else "")
+                + (f" · Inició {aseo.fecha_hora(a['started_at'])}" if a["started_at"] else "")
+                + (f" · Terminó {aseo.fecha_hora(a['finished_at'])}" if a["finished_at"] else "")
+                + ("" if a["worker_active"] else " · Cuenta desactivada")
+            )
+            if a["status"] == "pendiente" and is_open:
+                note = st.text_input("Observación para la trabajadora (opcional)",
+                                     key=f"aseo_note_{a['id']}")
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button("Aprobar", key=f"aseo_ok_{a['id']}", type="primary",
+                                 width="stretch"):
+                        _run(aseo.approve_assignment, "Postulación aprobada.", a["id"], note)
+                with b2:
+                    if st.button("Rechazar", key=f"aseo_no_{a['id']}", width="stretch"):
+                        _run(aseo.reject_assignment, "Postulación rechazada; el cupo quedó libre.",
+                             a["id"], note)
+            elif a["status"] == "aprobada" and not a["finished_at"] and is_open:
+                with st.popover("Cancelar asignación"):
+                    st.caption("El cupo vuelve a quedar disponible. Se conserva el registro.")
+                    reason = st.text_input("Motivo", key=f"aseo_cancel_reason_{a['id']}")
+                    if st.button("Confirmar cancelación", key=f"aseo_cancel_{a['id']}", type="primary"):
+                        _run(aseo.cancel_assignment, "Asignación cancelada.", a["id"], reason)
+    if is_open:
+        if int(req["slots"]) == 1:
+            if st.button("Habilitar segundo cupo", icon=":material/person_add:",
+                         key=f"aseo_slot2_{req['id']}"):
+                _run(aseo.set_request_slots, "Segundo cupo habilitado.", req["id"], 2)
+        elif 2 not in active:
+            if st.button("Quitar segundo cupo", key=f"aseo_slot1_{req['id']}"):
+                _run(aseo.set_request_slots, "El aseo volvió a tener un cupo.", req["id"], 1)
+
+
+def _applications_history(assignments):
+    if not assignments:
+        return
+    with st.expander(f"Historial de postulaciones ({len(assignments)})"):
+        for a in assignments:
+            detail = a["decision_note"] or a["cancel_reason"]
+            st.markdown(
+                f"- **{esc(a['full_name'])}** · cupo {a['slot_number']} · "
+                f"{esc(aseo.ASSIGNMENT_STATUS_LABELS[a['status']])} · tomado el "
+                f"{aseo.fecha_hora(a['taken_at'])}"
+                + (f" · revisado el {aseo.fecha_hora(a['decided_at'])}" if a["decided_at"] else "")
+                + (f" · cancelado el {aseo.fecha_hora(a['cancelled_at'])}" if a["cancelled_at"] else "")
+                + (f" · _{esc(detail)}_" if detail else "")
+            )
+
+
+def _settings_section(req):
+    with st.expander("Instrucciones, precio y fecha"):
+        with st.form(f"aseo_details_{req['id']}"):
+            instructions = st.text_area(
+                "Instrucciones para el personal (las ven las trabajadoras)",
+                value=req["instructions"],
+            )
+            notes = st.text_area("Notas internas (solo administración)", value=req["internal_notes"])
+            if st.form_submit_button("Guardar instrucciones"):
+                _run(aseo.update_request_details, "Instrucciones guardadas.",
+                     req["id"], instructions, notes)
+        st.divider()
+        p1, p2 = st.columns([2, 1], vertical_alignment="bottom")
+        with p1:
+            price = st.number_input("Precio del aseo", min_value=0, step=1000,
+                                    value=int(req["price"] or 0), key=f"aseo_price_{req['id']}")
+        with p2:
+            if st.button("Fijar precio", key=f"aseo_price_set_{req['id']}", width="stretch"):
+                _run(aseo.set_request_price, "Precio actualizado.", req["id"], int(price))
+        if req["price_source"] == "manual" and req["status"] in aseo.OPEN_REQUEST:
+            if st.button("Volver al precio automático", key=f"aseo_price_auto_{req['id']}"):
+                _run(aseo.set_request_price, "Precio automático restablecido.", req["id"], None)
+        st.caption("El precio automático se toma del gasto «Aseo» de la liquidación de la "
+                   "reserva o, si no existe, del valor habitual del departamento.")
+        if req["status"] in aseo.OPEN_REQUEST:
+            st.divider()
+            d1, d2 = st.columns([2, 1], vertical_alignment="bottom")
+            with d1:
+                new_date = st.date_input("Fecha del aseo", value=aseo._as_date(req["service_date"]),
+                                         key=f"aseo_date_{req['id']}", format="DD/MM/YYYY")
+            with d2:
+                if st.button("Cambiar fecha", key=f"aseo_date_set_{req['id']}", width="stretch"):
+                    _run(aseo.set_request_date, "Fecha actualizada.", req["id"], new_date)
+            if req["service_date_manual"]:
+                if st.button("Usar la fecha de salida de la reserva", key=f"aseo_date_auto_{req['id']}"):
+                    _run(aseo.set_request_date, "Fecha restablecida.", req["id"], None)
+
+
+def _logs_section(approved, logs):
+    _section("Registros de limpieza", "cada trabajadora registra lo suyo")
+    tabs = st.tabs([a["full_name"] for a in approved])
+    for tab, a in zip(tabs, approved):
+        with tab:
+            log = logs.get(a["id"]) or {}
+            if a["finished_at"]:
+                st.success(f"Finalizado el {aseo.fecha_hora(a['finished_at'])} · {a['final_status']}"
+                           + (f" · {a['final_notes']}" if a["final_notes"] else ""))
+            elif a["started_at"]:
+                st.info(f"En proceso desde {aseo.fecha_hora(a['started_at'])}.")
+            else:
+                st.caption("Aún no inicia el servicio.")
+            g, w, l = log.get("general"), log.get("windows"), log.get("laundry")
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.markdown("**Limpieza general**")
+                if g:
+                    st.markdown(f"Cumplimiento: **{esc(g['compliance'])}**")
+                    st.caption(", ".join(g["activities"]) or "Sin actividades marcadas")
+                    for label, key in (("Otras", "other_activities"), ("Observaciones", "observations"),
+                                       ("Problemas", "problems"), ("Incidencias", "incidents")):
+                        if g.get(key):
+                            st.caption(f"{label}: {g[key]}")
+                else:
+                    st.caption("Sin registro.")
+            with c2:
+                st.markdown("**Ventanas**")
+                if w:
+                    st.markdown(f"¿Limpiadas?: **{esc(w['windows_cleaned'])}**"
+                                + (f" · {w['windows_count']}" if w["windows_count"] is not None else ""))
+                    if w["pending"]:
+                        st.caption(f"Pendientes: {w['pending_detail']}")
+                    for label, key in (("Problemas", "problems"), ("Observaciones", "observations")):
+                        if w.get(key):
+                            st.caption(f"{label}: {w[key]}")
+                else:
+                    st.caption("Sin registro.")
+            with c3:
+                st.markdown("**Sábanas y lavandería**")
+                if l and not l["handled"]:
+                    st.caption("No le correspondió en este aseo.")
+                elif l:
+                    st.markdown(
+                        f"Salieron **{l['sheet_sets_removed']}** juegos · "
+                        f"a lavandería **{l['sheet_sets_to_laundry']}** · "
+                        f"entregados limpios **{l['sheet_sets_delivered']}**"
+                        + (f" · quedan disponibles **{l['clean_sets_left']}**"
+                           if l["clean_sets_left"] is not None else "")
+                    )
+                    st.caption(
+                        f"Toallas: retiradas {l['towels_removed']} · entregadas "
+                        f"{l['towels_delivered']} · a lavandería {l['towels_to_laundry']}"
+                        + (" · sábanas lavadas" if l["sheets_washed"] else "")
+                    )
+                    for label, key in (("Otros a lavandería", "other_textiles_to_laundry"),
+                                       ("Otros textiles", "other_textiles"),
+                                       ("Observaciones", "observations")):
+                        if l.get(key):
+                            st.caption(f"{label}: {l[key]}")
+                else:
+                    st.caption("Sin registro.")
+
+
+def _ratings_section(approved):
+    finished = [a for a in approved if a["finished_at"]]
+    if not finished:
+        return
+    _section("Calificaciones", "individuales; la trabajadora solo puede leerlas")
+    for a in finished:
+        with st.expander(f"{a['full_name']} · "
+                         + (f"{a['score']}/5" if a["score"] else "sin calificar")):
+            with st.form(f"aseo_rate_{a['id']}"):
+                score = st.slider("Calificación", 1, 5, int(a["score"] or 5))
+                positives = st.text_area("Aspectos positivos", value=a["positives"] or "")
+                improvements = st.text_area("Aspectos por mejorar", value=a["improvements"] or "")
+                observations = st.text_area("Observaciones", value=a["rating_observations"] or "")
+                if st.form_submit_button("Guardar calificación", type="primary"):
+                    _run(aseo.save_rating, "Calificación guardada.", a["id"], score,
+                         observations, positives, improvements)
+
+
+def _distribution_section(req, approved):
+    _section("Distribución del ingreso", "el precio es uno solo por servicio")
+    if req["price"] is None:
+        st.info("Define el precio del aseo para distribuirlo.")
+        return
+    price = int(req["price"])
+    st.caption(f"Precio del servicio: {aseo.money(price)}. La suma nunca puede superar ese valor.")
+    mode = st.radio("Distribuir por", ["Montos", "Porcentajes"], horizontal=True,
+                    key=f"aseo_mode_{req['id']}")
+    default_pct = round(100 / len(approved), 2)
+    values = []
+    cols = st.columns(len(approved))
+    for col, a in zip(cols, approved):
+        with col:
+            locked = bool(a["payment_id"])
+            if mode == "Porcentajes":
+                current = float(a["earning_percent"]) if a["earning_percent"] is not None else default_pct
+                values.append(st.number_input(
+                    f"{a['full_name']} (%)", 0.0, 100.0, current, step=5.0,
+                    key=f"aseo_pct_{a['id']}", disabled=locked))
+            else:
+                current = int(a["earning_amount"]) if a["earning_amount"] is not None else price // len(approved)
+                values.append(st.number_input(
+                    f"{a['full_name']} ($)", 0, price, min(current, price), step=500,
+                    key=f"aseo_amt_{a['id']}", disabled=locked))
+            if locked:
+                st.caption("Pagado; no se puede modificar.")
+    try:
+        if mode == "Porcentajes":
+            amounts = aseo.split_by_percent(price, values)
+            percents = values
+        else:
+            amounts = aseo.validate_distribution(price, values)
+            percents = [None] * len(values)
+    except aseo.AseoError as exc:
+        st.error(str(exc))
+        return
+    st.markdown(" · ".join(
+        f"{esc(a['full_name'])}: **{aseo.money(x)}**" for a, x in zip(approved, amounts)
+    ) + f" · Sin asignar: **{aseo.money(price - sum(amounts))}**")
+    if st.button("Guardar distribución", type="primary", key=f"aseo_dist_{req['id']}"):
+        items = [
+            {"assignment_id": a["id"], "amount": amount, "percent": pct}
+            for a, amount, pct in zip(approved, amounts, percents) if not a["payment_id"]
+        ]
+        _run(aseo.set_distribution, "Distribución guardada.", req["id"], items)
+
+
+def _describe(details, workers):
+    if not isinstance(details, dict):
+        return ""
+    parts = []
+    for key, value in details.items():
+        if value in (None, "", {}, []):
+            continue
+        if key == "trabajadora":
+            value = workers.get(value, f"N.º {value}")
+        if key in ("asignacion", "anterior"):
+            continue
+        if isinstance(value, dict):
+            value = ", ".join(f"{workers.get(int(k), k) if str(k).isdigit() else k}: {v}"
+                              for k, v in value.items())
+        parts.append(f"{key.replace('_', ' ')}: {value}")
+    return " · ".join(parts)
+
+
+def _actor(actor, workers):
+    if actor and actor.startswith("trabajadora:"):
+        return workers.get(int(actor.split(":")[1]), "Trabajadora")
+    return {"admin": "Administración", "sistema": "Sistema"}.get(actor, actor)
+
+
+def _history_section(history, workers):
+    with st.expander(f"Historial completo ({len(history)} eventos)"):
+        for h in history:
+            st.markdown(
+                f"- {aseo.fecha_hora(h['created_at'])} · **{esc(ACTION_LABELS.get(h['action'], h['action']))}**"
+                f" · {esc(_actor(h['actor'], workers))}"
+                + (f" · {esc(_describe(h['details'], workers))}" if _describe(h["details"], workers) else "")
+            )
+
+
+def _danger_section(req):
+    if req["status"] == "abierta":
+        with st.expander("Cancelar esta solicitud de aseo"):
+            st.caption("Se conserva todo el historial. Puedes reabrirla después.")
+            reason = st.text_input("Motivo", key=f"aseo_req_cancel_reason_{req['id']}")
+            if st.button("Cancelar solicitud", key=f"aseo_req_cancel_{req['id']}"):
+                _run(aseo.cancel_request, "Solicitud cancelada.", req["id"], reason)
+    elif req["status"] == "cancelada":
+        if st.button("Reabrir solicitud", key=f"aseo_req_reopen_{req['id']}"):
+            _run(aseo.reopen_request, "Solicitud reabierta.", req["id"])
+
+
+# =========================================================
+# TRABAJADORAS
+# =========================================================
+
+def _workers_view():
+    selected = st.session_state.get(STATE_WORKER)
+    if selected:
+        _worker_detail(int(selected))
+        return
+    with _CTX["db"]() as conn:
+        workers = aseo.list_workers(conn)
+    with st.expander(":material/person_add: Crear trabajadora", expanded=not workers):
+        with st.form("aseo_new_worker", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            with c1:
+                name = st.text_input("Nombre completo")
+                username = st.text_input("Usuario para ingresar", placeholder="ej.: ana.perez")
+                email = st.text_input("Correo (opcional)")
+            with c2:
+                phone = st.text_input("Teléfono (opcional)")
+                password = st.text_input("Contraseña inicial", type="password")
+                repeat = st.text_input("Repite la contraseña", type="password")
+            notes = st.text_area("Notas internas (opcional)")
+            st.caption(f"Mínimo {aseo.MIN_PASSWORD_LENGTH} caracteres con letras y números. "
+                       "La trabajadora deberá cambiarla en su primer ingreso.")
+            if st.form_submit_button("Crear cuenta", type="primary"):
+                if password != repeat:
+                    st.error("Las contraseñas no coinciden.")
+                else:
+                    _run(aseo.create_worker, "Cuenta creada.", name, username, password,
+                         email, phone, notes)
+    if not workers:
+        st.info("Aún no hay trabajadoras registradas.")
+        return
+    _CTX["metric_grid"]([
+        ("Trabajadoras activas", sum(1 for w in workers if w["active"])),
+        ("Aseos en curso", sum(int(w["services_open"]) for w in workers)),
+        ("Postulaciones por revisar", sum(int(w["pending_count"]) for w in workers)),
+        ("Aseos realizados", sum(int(w["services_done"]) for w in workers)),
+    ])
+    for w in workers:
+        col1, col2 = st.columns([5, 1], vertical_alignment="center")
+        with col1:
+            pill = ("ok", "Activa") if w["active"] else ("danger", "Inactiva")
+            avg = f"{w['avg_score']}/5 ({w['ratings_count']})" if w["ratings_count"] else "sin calificaciones"
+            st.markdown(
+                f"""
+                <div class="detail-box compact">
+                    <div class="row-head">
+                        <span class="row-name">{esc(w['full_name'])}</span>
+                        <span class="status-pill {pill[0]}">{pill[1]}</span>
+                    </div>
+                    <div class="row-meta">@{esc(w['username'])}{(' · ' + esc(w['phone'])) if w['phone'] else ''}
+                        · último ingreso {esc(aseo.fecha_hora(w['last_login_at']))}</div>
+                    <div class="row-meta">Realizados <b>{w['services_done']}</b> · En curso
+                        <b>{w['services_open']}</b> · Compartidos <b>{w['shared_count']}</b> ·
+                        Calificación <b>{esc(avg)}</b></div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        with col2:
+            if st.button("Ver ficha", key=f"aseo_worker_{w['id']}", width="stretch"):
+                st.session_state[STATE_WORKER] = int(w["id"])
+                st.rerun()
+
+
+def _worker_detail(worker_id):
+    with _CTX["db"]() as conn:
+        w = aseo.get_worker(conn, worker_id)
+        services = aseo.my_assignments(conn, worker_id) if w else []
+        earnings = aseo.worker_earnings(conn, worker_id) if w else []
+        ratings = aseo.worker_ratings(conn, worker_id) if w else []
+        history = aseo.worker_history(conn, worker_id) if w else []
+        payments = aseo.worker_payments(conn, worker_id) if w else []
+    if st.button("← Volver a trabajadoras"):
+        st.session_state.pop(STATE_WORKER, None)
+        st.rerun()
+    if not w:
+        st.error("La trabajadora no existe.")
+        return
+    pill = ("ok", "Activa") if w["active"] else ("danger", "Inactiva")
+    st.markdown(
+        f"""<div class="reservation-heading">
+            <span class="reservation-heading-guest">{esc(w['full_name'])}</span>
+            <span class="reservation-heading-place">@{esc(w['username'])}</span>
+            <span class="status-pill {pill[0]}">{pill[1]}</span>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+    summary = aseo.income_summary(earnings)
+    _CTX["metric_grid"]([
+        ("Aseos realizados", summary["services_done"]),
+        ("Dinero generado", aseo.money(summary["generated"])),
+        ("Pendiente de pago", aseo.money(summary["pending"])),
+        ("Pagado", aseo.money(summary["paid"])),
+    ], accent=True)
+
+    tab_services, tab_income, tab_ratings, tab_account = st.tabs(
+        ["Aseos", "Ingresos y pagos", "Calificaciones", "Cuenta"]
+    )
+    with tab_services:
+        if not services:
+            st.info("Sin aseos todavía.")
+        for s in services:
+            label = (
+                "Aseo cancelado" if s["request_status"] == "cancelada"
+                else "Finalizado" if s["finished_at"]
+                else "En proceso" if s["started_at"] and s["assignment_status"] == "aprobada"
+                else aseo.ASSIGNMENT_STATUS_LABELS[s["assignment_status"]]
+            )
+            cols = st.columns([5, 1], vertical_alignment="center")
+            with cols[0]:
+                st.markdown(
+                    f"**{esc(s['condo_name'])} · {esc(s['department_name'])}** · "
+                    f"{esc(aseo.fecha_corta(s['service_date']))} · {esc(label)}"
+                    + (f" · compartido con {esc(s['partners'])}" if s["partners"] else "")
+                    + (f" · {s['score']}/5" if s["score"] else "")
+                )
+            with cols[1]:
+                if st.button("Abrir", key=f"aseo_w_open_{s['assignment_id']}", width="stretch"):
+                    st.session_state[STATE_REQUEST] = int(s["request_id"])
+                    st.session_state.aseo_view = "Solicitudes"
+                    st.rerun()
+    with tab_income:
+        if summary["upcoming"]:
+            st.caption(f"Asignado en aseos aún no terminados: {aseo.money(summary['upcoming'])}.")
+        for e in earnings:
+            state = ("pagado el " + aseo.fecha_hora(e["paid_on"])) if e["payment_id"] else (
+                "pendiente de pago" if e["request_status"] == "finalizada" else "aseo no finalizado")
+            st.markdown(
+                f"- {esc(aseo.fecha_corta(e['service_date']))} · {esc(e['condo_name'])} · "
+                f"{esc(e['department_name'])} · precio {aseo.money(e['price'])} · "
+                f"le corresponde **{aseo.money(e['amount'])}** · {esc(state)}"
+            )
+        if payments:
+            st.markdown("**Pagos**")
+            for p in payments:
+                st.markdown(
+                    f"- {aseo.fecha_hora(p['paid_on'])} · {aseo.money(p['amount'])} · {esc(p['method'])}"
+                    + (f" · Ref. {esc(p['reference'])}" if p["reference"] else "")
+                    + (f" · ANULADO ({esc(p['void_reason'])})" if p["voided_at"] else "")
+                )
+    with tab_ratings:
+        if not ratings:
+            st.info("Sin calificaciones.")
+        for r in ratings:
+            st.markdown(
+                f"- **{r['score']}/5** · {esc(r['condo_name'])} · {esc(r['department_name'])} · "
+                f"{esc(aseo.fecha_corta(r['service_date']))}"
+                + (f" · + {esc(r['positives'])}" if r["positives"] else "")
+                + (f" · a mejorar: {esc(r['improvements'])}" if r["improvements"] else "")
+            )
+    with tab_account:
+        with st.form(f"aseo_edit_worker_{w['id']}"):
+            c1, c2 = st.columns(2)
+            with c1:
+                name = st.text_input("Nombre completo", value=w["full_name"])
+                username = st.text_input("Usuario", value=w["username"])
+            with c2:
+                email = st.text_input("Correo", value=w["email"])
+                phone = st.text_input("Teléfono", value=w["phone"])
+            notes = st.text_area("Notas internas", value=w["notes"])
+            if st.form_submit_button("Guardar datos", type="primary"):
+                _run(aseo.update_worker, "Datos actualizados.", w["id"], name, username,
+                     email, phone, notes)
+        st.caption(f"Cuenta creada el {aseo.fecha_hora(w['created_at'])}"
+                   + (f" · desactivada el {aseo.fecha_hora(w['deactivated_at'])}" if w["deactivated_at"] else ""))
+        c1, c2 = st.columns(2)
+        with c1:
+            if w["active"]:
+                with st.popover("Desactivar cuenta", width="stretch"):
+                    st.caption("Cierra sus sesiones y libera sus postulaciones pendientes. "
+                               "Su historial, registros e ingresos se conservan.")
+                    if st.button("Confirmar desactivación", key=f"aseo_deact_{w['id']}", type="primary"):
+                        _run(aseo.set_worker_active, "Cuenta desactivada.", w["id"], False)
+            else:
+                if st.button("Activar cuenta", key=f"aseo_act_{w['id']}", width="stretch"):
+                    _run(aseo.set_worker_active, "Cuenta activada.", w["id"], True)
+        with c2:
+            with st.popover("Restablecer contraseña", width="stretch"):
+                new = st.text_input("Contraseña temporal", type="password", key=f"aseo_pw_{w['id']}")
+                st.caption("Deberá cambiarla al ingresar. Se cierran sus sesiones abiertas.")
+                if st.button("Restablecer", key=f"aseo_pw_btn_{w['id']}", type="primary"):
+                    _run(aseo.reset_worker_password, "Contraseña restablecida.", w["id"], new)
+        if history:
+            with st.expander("Historial de la cuenta"):
+                for h in history:
+                    st.markdown(f"- {aseo.fecha_hora(h['created_at'])} · "
+                                f"{esc(ACTION_LABELS.get(h['action'], h['action']))}")
+
+
+# =========================================================
+# PAGOS AL PERSONAL
+# =========================================================
+
+def _payments_view():
+    with _CTX["db"]() as conn:
+        unpaid = aseo.unpaid_earnings(conn)
+        payments = aseo.worker_payments(conn)
+    st.caption("Pagos al personal de aseo. Están separados de los pagos de las reservas y "
+               "de las liquidaciones de propietarios.")
+    _section("Pendientes de pago")
+    if not unpaid:
+        st.success("No hay montos pendientes de pago.")
+    by_worker = {}
+    for e in unpaid:
+        by_worker.setdefault((e["worker_id"], e["full_name"]), []).append(e)
+    for (worker_id, name), items in by_worker.items():
+        total = sum(int(i["amount"]) for i in items)
+        with st.expander(f"{name} · {aseo.money(total)} ({len(items)} aseos)"):
+            options = {i["earning_id"]: i for i in items}
+            chosen = st.multiselect(
+                "Servicios a pagar", list(options), default=list(options),
+                format_func=lambda eid: (
+                    f"{aseo.fecha_corta(options[eid]['service_date'])} · "
+                    f"{options[eid]['condo_name']} · {options[eid]['department_name']} · "
+                    f"{aseo.money(options[eid]['amount'])}"
+                ),
+                key=f"aseo_pay_sel_{worker_id}",
+            )
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                paid_on = st.date_input("Fecha del pago", value=aseo.today_cl(),
+                                        key=f"aseo_pay_date_{worker_id}", format="DD/MM/YYYY")
+            with c2:
+                method = st.selectbox("Medio", aseo.PAYMENT_METHODS, key=f"aseo_pay_method_{worker_id}")
+            with c3:
+                reference = st.text_input("Referencia", key=f"aseo_pay_ref_{worker_id}")
+            amount = sum(int(options[i]["amount"]) for i in chosen)
+            if st.button(f"Registrar pago de {aseo.money(amount)}", type="primary",
+                         key=f"aseo_pay_btn_{worker_id}", disabled=not chosen):
+                _run(aseo.record_worker_payment, "Pago registrado.", worker_id, chosen,
+                     paid_on, method, reference)
+    _section("Historial de pagos")
+    if not payments:
+        st.info("Aún no hay pagos registrados.")
+    for p in payments:
+        voided = bool(p["voided_at"])
+        st.markdown(
+            f'<div class="payment-row{" voided" if voided else ""}">'
+            f"<span>{aseo.fecha_hora(p['paid_on'])} · {esc(p['full_name'])} · {esc(p['method'])}"
+            f"{(' · Ref. ' + esc(p['reference'])) if p['reference'] else ''}</span>"
+            f"<strong>{aseo.money(p['amount'])}</strong>"
+            f"<span>{p['items']} aseos{' · ANULADO' if voided else ''}</span></div>",
+            unsafe_allow_html=True,
+        )
+        if not voided:
+            with st.popover("Anular este pago"):
+                st.caption("El pago no se borra; los montos vuelven a quedar pendientes.")
+                reason = st.text_input("Motivo", key=f"aseo_void_reason_{p['id']}")
+                if st.button("Confirmar anulación", key=f"aseo_void_{p['id']}", type="primary"):
+                    _run(aseo.void_worker_payment, "Pago anulado.", p["id"], reason)
