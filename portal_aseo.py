@@ -38,15 +38,34 @@ ORANGE_BG = "#FFF1D6"
 RED = "#B32F49"
 RED_BG = "#FCE9ED"
 
+# Ancho máximo del portal: se ve como teléfono también en computador.
+PHONE_WIDTH = 480
+
 st.markdown(
     f"""
     <style>
-    [data-testid="stHeader"] {{ background: {PINK_SOFT}; }}
-    /* En pantallas angostas Streamlit mueve el menú superior a un panel
-       lateral poco visible; el portal usa en su lugar una barra inferior. */
-    [data-testid="stSidebar"], [data-testid="stExpandSidebarButton"] {{ display: none; }}
-    .st-key-bottom_nav {{ display: none !important; }}
-    [data-testid="stMainBlockContainer"] {{ max-width: 760px; padding-top: 4.5rem; padding-bottom: 4rem; }}
+    /* Formato de teléfono en cualquier pantalla: una sola columna angosta,
+       sin la barra superior de Streamlit, con la navegación abajo. */
+    [data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
+    [data-testid="stSidebar"], [data-testid="stExpandSidebarButton"] {{ display: none !important; }}
+    html, body, [data-testid="stApp"] {{ overflow-x: hidden; }}
+    [data-testid="stMainBlockContainer"] {{
+        max-width: {PHONE_WIDTH}px; padding: 1.4rem 1rem 7rem !important;
+    }}
+    @media (min-width: {PHONE_WIDTH + 40}px) {{
+        [data-testid="stApp"] {{ background: #F1E4EB; }}
+        [data-testid="stMain"] > div {{ background: {PINK_SOFT}; }}
+        [data-testid="stMainBlockContainer"] {{
+            background: {PINK_SOFT}; min-height: 100vh;
+            box-shadow: 0 0 0 1px {LINE}, 0 20px 60px rgba(74,20,52,.10);
+        }}
+    }}
+    /* Que nada se salga del ancho del teléfono. */
+    [data-testid="stMainBlockContainer"] * {{ max-width: 100%; }}
+    [data-baseweb="tab-list"] {{ flex-wrap: wrap; gap: 2px 4px; }}
+    [data-baseweb="tab-list"] button {{ padding-left: 8px; padding-right: 8px; }}
+    [data-testid="stButtonGroup"] > div {{ flex-wrap: wrap; gap: 6px; }}
+    [data-testid="stButtonGroup"] button {{ border-radius: 999px !important; border: 1px solid {LINE} !important; }}
     [data-testid="stMarkdownContainer"]:has(> div:last-child:not(.p-section)) {{ margin-bottom: 0; }}
     [class*="st-key-card_"] {{ background: #FFFFFF; }}
     .stButton button, .stFormSubmitButton button {{ min-height: 46px; font-weight: 600; }}
@@ -110,10 +129,10 @@ st.markdown(
     .pill.danger {{ color: {RED}; background: {RED_BG}; }}
     .stars {{ color: {FUCHSIA}; font-size: 1.15rem; letter-spacing: 2px; }}
 
-    @media (max-width: 768px) {{
-        [data-testid="stMainBlockContainer"] {{ padding-top: 3.6rem; padding-bottom: 6.5rem; }}
-        .st-key-bottom_nav {{
-            display: flex !important; position: fixed; left: 0; right: 0; bottom: 0;
+    /* Barra de navegación inferior (siempre visible, del ancho del teléfono). */
+    .st-key-bottom_nav {{
+            display: flex !important; position: fixed; bottom: 0;
+            left: 50%; transform: translateX(-50%); width: min(100%, {PHONE_WIDTH}px);
             z-index: 999990; background: #FFFFFF; border-top: 1px solid {LINE};
             box-shadow: 0 -4px 18px rgba(74, 20, 52, .08);
             padding: 5px 4px calc(6px + env(safe-area-inset-bottom));
@@ -132,10 +151,8 @@ st.markdown(
         .st-key-bottom_nav a[aria-current="page"] {{ background: {PINK_LIGHT}; }}
         .st-key-bottom_nav a[aria-current="page"] p,
         .st-key-bottom_nav a[aria-current="page"] span[data-testid="stIconMaterial"] {{ color: {FUCHSIA_DARK}; }}
-    }}
 
     @media (max-width: 640px) {{
-        [data-testid="stMainBlockContainer"] {{ padding-left: .9rem; padding-right: .9rem; }}
         .p-hero h1 {{ font-size: 1.4rem; }}
         .p-metric b {{ font-size: 1.15rem; }}
         .job-price {{ font-size: 1.12rem; }}
@@ -148,6 +165,31 @@ st.markdown(
 TOKEN_KEY = "aseo_token"
 COOKIE = "aseo_sesion"
 DETAIL_KEY = "portal_detail"
+DETAIL_PARAM = "aseo"  # el aseo abierto también va en la URL: sobrevive a recargas
+
+
+def open_detail(assignment_id):
+    st.session_state[DETAIL_KEY] = int(assignment_id)
+
+
+def close_detail():
+    st.session_state.pop(DETAIL_KEY, None)
+    st.query_params.pop(DETAIL_PARAM, None)
+
+
+def current_detail():
+    """Aseo abierto en 'Mis aseos'. Se guarda en la URL para que al recargar la
+    página o al reiniciarse la app vuelva al mismo aseo (la base valida que
+    sea de esta trabajadora)."""
+    detail = st.session_state.get(DETAIL_KEY)
+    if detail is None:
+        raw = st.query_params.get(DETAIL_PARAM, "")
+        detail = int(raw) if str(raw).isdigit() else None
+        if detail is not None:
+            st.session_state[DETAIL_KEY] = detail
+    if detail is not None and st.query_params.get(DETAIL_PARAM) != str(detail):
+        st.query_params[DETAIL_PARAM] = str(detail)
+    return detail
 WORKER = None  # trabajadora autenticada en esta ejecución
 PAGES = {}
 
@@ -422,7 +464,7 @@ def page_disponibles():
                 except aseo.AseoError as exc:
                     st.error(str(exc))
                 else:
-                    st.session_state[DETAIL_KEY] = aid
+                    open_detail(aid)
                     st.toast("¡Listo! Quedó pendiente de aprobación.")
                     st.switch_page(PAGES["mis"])
             if skip:
@@ -473,14 +515,14 @@ def my_card(row, prefix):
             unsafe_allow_html=True,
         )
         if st.button("Abrir", key=f"open_{prefix}_{row['assignment_id']}", width="stretch"):
-            st.session_state[DETAIL_KEY] = row["assignment_id"]
+            open_detail(row["assignment_id"])
             if prefix.startswith("home"):
                 st.switch_page(PAGES["mis"])
             st.rerun()
 
 
 def page_mis_aseos():
-    detail = st.session_state.get(DETAIL_KEY)
+    detail = current_detail()
     if detail:
         assignment_detail(int(detail))
         return
@@ -507,7 +549,7 @@ def assignment_detail(assignment_id):
         row = aseo.get_my_assignment(conn, assignment_id, WORKER["id"])
         logs = aseo.get_logs(conn, assignment_id) if row else None
     if st.button("← Volver a Mis aseos"):
-        st.session_state.pop(DETAIL_KEY, None)
+        close_detail()
         st.rerun()
     if not row:
         st.error("No encontramos este aseo.")
@@ -567,7 +609,7 @@ def assignment_detail(assignment_id):
                 except aseo.AseoError as exc:
                     st.error(str(exc))
                 else:
-                    st.session_state.pop(DETAIL_KEY, None)
+                    close_detail()
                     st.toast("Postulación retirada.")
                     st.rerun()
         return
@@ -595,10 +637,10 @@ def assignment_detail(assignment_id):
     done = {k: bool(logs[k]) for k in ("general", "windows", "laundry")}
     mark = lambda ok: "✓ " if ok else ""
     tabs = st.tabs([
-        f"{mark(done['general'])}Limpieza general",
+        f"{mark(done['general'])}General",
         f"{mark(done['windows'])}Ventanas",
-        f"{mark(done['laundry'])}Sábanas y lavandería",
-        "Finalizar",
+        f"{mark(done['laundry'])}Sábanas",
+        "Terminar",
     ])
     with tabs[0]:
         general_form(assignment_id, logs["general"])
@@ -929,7 +971,7 @@ def main():
         "perfil": st.Page(page_perfil, title="Mi perfil", icon=":material/person:",
                           url_path="perfil"),
     }
-    page = st.navigation(list(PAGES.values()), position="top")
+    page = st.navigation(list(PAGES.values()), position="hidden")
     pending_cookie = st.session_state.pop("portal_cookie", None)
     if pending_cookie:
         _cookie_script(pending_cookie, aseo.REMEMBER_DAYS * 86400)
