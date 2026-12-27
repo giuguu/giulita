@@ -8,6 +8,7 @@ modificar ninguna pantalla existente. Toda la lógica vive en aseo.py.
 from datetime import timedelta
 from html import escape
 
+import pandas as pd
 import streamlit as st
 
 import aseo
@@ -52,6 +53,8 @@ ACTION_LABELS = {
     "bloqueo_temporal": "Bloqueo temporal por intentos fallidos",
     "pago_registrado": "Pago registrado",
     "pago_anulado": "Pago anulado",
+    "llaves_actualizadas": "Llaves",
+    "valor_aseo_actualizado": "Valor del aseo del departamento",
 }
 
 
@@ -107,14 +110,21 @@ def render(db_connection, header, metric_grid):
         return
     if "aseo_view" not in st.session_state:
         st.session_state.aseo_view = "Solicitudes"
+    with db_connection() as conn:
+        aseo.ensure_prices_keys(conn)
     view = st.segmented_control(
-        "Vista de aseos", ["Solicitudes", "Trabajadoras", "Pagos al personal"],
+        "Vista de aseos",
+        ["Solicitudes", "Trabajadoras", "Pagos al personal", "Precios", "Llaves"],
         key="aseo_view", label_visibility="collapsed",
     )
     if view == "Trabajadoras":
         _workers_view()
     elif view == "Pagos al personal":
         _payments_view()
+    elif view == "Precios":
+        _prices_view()
+    elif view == "Llaves":
+        _keys_view()
     else:
         _requests_view()
 
@@ -356,12 +366,16 @@ def _settings_section(req):
                                     value=int(req["price"] or 0), key=f"aseo_price_{req['id']}")
         with p2:
             if st.button("Fijar precio", key=f"aseo_price_set_{req['id']}", width="stretch"):
-                _run(aseo.set_request_price, "Precio actualizado.", req["id"], int(price))
+                _run(aseo.set_request_price, "Precio actualizado.", req["id"], int(price),
+                     remember=st.session_state.get(f"aseo_price_remember_{req['id']}", True))
+        st.checkbox("Usar este valor también para los próximos aseos de este departamento",
+                    value=True, key=f"aseo_price_remember_{req['id']}")
         if req["price_source"] == "manual" and req["status"] in aseo.OPEN_REQUEST:
             if st.button("Volver al precio automático", key=f"aseo_price_auto_{req['id']}"):
                 _run(aseo.set_request_price, "Precio automático restablecido.", req["id"], None)
-        st.caption("El precio automático se toma del gasto «Aseo» de la liquidación de la "
-                   "reserva o, si no existe, del valor habitual del departamento.")
+        st.caption("El precio automático es el valor del aseo del departamento (vista "
+                   "«Precios»). Si el departamento no lo tiene, se usa el gasto «Aseo» de la "
+                   "liquidación de la reserva o el valor habitual de sus ajustes.")
         if req["status"] in aseo.OPEN_REQUEST:
             st.divider()
             d1, d2 = st.columns([2, 1], vertical_alignment="bottom")
@@ -808,3 +822,136 @@ def _payments_view():
                 reason = st.text_input("Motivo", key=f"aseo_void_reason_{p['id']}")
                 if st.button("Confirmar anulación", key=f"aseo_void_{p['id']}", type="primary"):
                     _run(aseo.void_worker_payment, "Pago anulado.", p["id"], reason)
+
+
+# =========================================================
+# PRECIOS POR DEPARTAMENTO
+# =========================================================
+
+def _prices_view():
+    with _CTX["db"]() as conn:
+        rows = aseo.department_prices(conn)
+    missing = sum(r["price"] is None for r in rows)
+    _CTX["metric_grid"]([
+        ("Departamentos", len(rows)),
+        ("Con valor de aseo", len(rows) - missing),
+        ("Sin valor", missing),
+        ("Aseos abiertos sin precio", sum(int(r["open_without_price"]) for r in rows)),
+    ], accent=True)
+    st.caption("Lo que se paga por el aseo de cada departamento. Cada reserva nueva toma este "
+               "valor automáticamente y los aseos abiertos se actualizan, salvo los que "
+               "tienen un precio fijado a mano o dinero ya distribuido. No cambia las "
+               "liquidaciones.")
+    table = pd.DataFrame({
+        "id": [r["department_id"] for r in rows],
+        "Edificio": [r["condo"] or "" for r in rows],
+        "Departamento": [r["name"] or "" for r in rows],
+        "Valor del aseo": pd.array([r["price"] for r in rows], dtype="Int64"),
+        "Aseos abiertos sin precio": [int(r["open_without_price"]) for r in rows],
+    })
+    edited = st.data_editor(
+        table, key="aseo_prices_editor", hide_index=True, width="stretch",
+        disabled=["id", "Edificio", "Departamento", "Aseos abiertos sin precio"],
+        column_config={
+            "id": None,
+            "Valor del aseo": st.column_config.NumberColumn(
+                "Valor del aseo", min_value=0, step=1000, format="localized",
+                help="Déjalo vacío o en 0 para quitar el valor."),
+        },
+    )
+    def value(v):
+        return None if pd.isna(v) or int(v) <= 0 else int(v)
+
+    before = {int(i): value(v) for i, v in zip(table["id"], table["Valor del aseo"])}
+    changes = [(int(i), value(v)) for i, v in zip(edited["id"], edited["Valor del aseo"])
+               if value(v) != before.get(int(i))]
+    if st.button(f"Guardar cambios ({len(changes)})", type="primary", disabled=not changes,
+                 key="aseo_prices_save"):
+        updated = 0
+        try:
+            with _CTX["db"]() as conn:
+                for dept_id, value in changes:
+                    updated += aseo.set_department_price(conn, dept_id, value)
+        except aseo.AseoError as exc:
+            st.error(str(exc))
+        else:
+            st.toast(f"Valores guardados. {updated} aseos abiertos actualizados.")
+            st.rerun()
+
+
+# =========================================================
+# LLAVES
+# =========================================================
+
+def _keys_view():
+    with _CTX["db"]() as conn:
+        rows = aseo.department_keys_list(conn)
+        workers = aseo.list_workers(conn)
+    names = {w["id"]: w["full_name"] for w in workers}
+    with_workers = [r for r in rows if r["holder"] == "trabajadora"]
+    _CTX["metric_grid"]([
+        ("Departamentos", len(rows)),
+        ("Llaves con trabajadoras", len(with_workers)),
+        ("En conserjería", sum(r["holder"] == "conserjeria" for r in rows)),
+        ("En administración", sum(r["holder"] == "administracion" for r in rows)),
+    ], accent=True)
+    st.caption("Quién tiene hoy las llaves de cada departamento. Las trabajadoras también "
+               "pueden registrar desde su portal que las recibieron o dónde las dejaron. "
+               "Cada cambio queda en el historial.")
+
+    def holder_text(r):
+        if r["holder"] == "trabajadora":
+            return f"Trabajadora: {r['worker_name'] or 'sin nombre'}"
+        return aseo.KEY_HOLDERS.get(r["holder"], r["holder"])
+
+    st.dataframe([{
+        "Edificio": r["condo"] or "",
+        "Departamento": r["name"] or "",
+        "Tiene las llaves": holder_text(r) + ("" if r["registered"] else " (sin registrar)"),
+        "Nota": r["note"],
+        "Actualizado": aseo.fecha_hora(r["updated_at"]) if r["updated_at"] else "—",
+    } for r in rows], hide_index=True, width="stretch")
+    if not rows:
+        return
+
+    _section("Registrar llaves")
+    by_id = {r["department_id"]: r for r in rows}
+    dept = st.selectbox(
+        "Departamento", list(by_id), key="aseo_keys_dept",
+        format_func=lambda d: f"{by_id[d]['condo']} · {by_id[d]['name']} — {holder_text(by_id[d])}",
+    )
+    current = by_id[dept]
+    holders = list(aseo.KEY_HOLDERS)
+    c1, c2 = st.columns(2)
+    with c1:
+        holder = st.selectbox("¿Quién tiene las llaves?", holders,
+                              index=holders.index(current["holder"]),
+                              format_func=aseo.KEY_HOLDERS.get, key=f"aseo_keys_holder_{dept}")
+    worker_id = None
+    with c2:
+        if holder == "trabajadora":
+            active = [w["id"] for w in workers if w["active"] or w["id"] == current["worker_id"]]
+            if not active:
+                st.warning("No hay trabajadoras creadas.")
+            else:
+                worker_id = st.selectbox(
+                    "Trabajadora", active, format_func=names.get, key=f"aseo_keys_worker_{dept}",
+                    index=active.index(current["worker_id"]) if current["worker_id"] in active else 0,
+                )
+    note = st.text_input("Nota (opcional)", value=current["note"], key=f"aseo_keys_note_{dept}",
+                         placeholder="Ej.: juego de 2 llaves y tarjeta del estacionamiento")
+    if st.button("Guardar llaves", type="primary", key=f"aseo_keys_save_{dept}"):
+        _run(aseo.set_department_keys, "Llaves registradas.", dept, holder, worker_id, note)
+    with _CTX["db"]() as conn:
+        history = aseo.key_history(conn, dept)
+    with st.expander(f"Historial de llaves de este departamento ({len(history)})"):
+        if not history:
+            st.caption("Sin movimientos registrados.")
+        for h in history:
+            d = h["details"] or {}
+            who = aseo.KEY_HOLDERS.get(d.get("ahora"), d.get("ahora") or "")
+            if d.get("ahora") == "trabajadora":
+                who = names.get(d.get("trabajadora"), "Trabajadora")
+            st.markdown(f"- {aseo.fecha_hora(h['created_at'])} · **{esc(who)}** · "
+                        f"{esc(_actor(h['actor'], names))}"
+                        + (f" · {esc(d.get('nota'))}" if d.get("nota") else ""))

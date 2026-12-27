@@ -570,5 +570,90 @@ class AseoIntegrationTests(unittest.TestCase):
         shown = aseo.fifo(list(reversed(rows)), TODAY)
         self.assertEqual([r["id"] for r in shown][:n], [r["id"] for r in rows][:n])
 
+    # ----------------------------------------------------- valor del aseo por departamento
+    def test_18_department_price_fills_and_applies_to_new_reservations(self):
+        manual_rid = self.reserve(dept=self.dept_b, start=70)
+        auto_rid = self.reserve(dept=self.dept_b, start=75)
+        manual = self.request_for(manual_rid)
+        aseo.set_request_price(self.conn, manual["id"], 19000)  # precio a mano, sin recordar
+        self.assertIsNone(self.request_for(auto_rid)["price"])
+        # Al aplicar la migración se rellena el valor con los precios existentes:
+        # dept_a desde su valor habitual, dept_b desde el último precio usado.
+        prices = {r["department_id"]: r["price"] for r in aseo.department_prices(self.conn)}
+        self.assertEqual(prices[self.dept_a], 25000)
+        self.assertEqual(prices[self.dept_b], 19000)
+        self.assertEqual(self.request_for(auto_rid)["price"], 19000)
+        # Cambiar el valor actualiza los aseos abiertos y las reservas nuevas,
+        # pero respeta el precio fijado a mano.
+        changed = aseo.set_department_price(self.conn, self.dept_b, 30000)
+        self.assertGreaterEqual(changed, 1)
+        self.assertEqual(self.request_for(auto_rid)["price"], 30000)
+        self.assertEqual(self.request_for(auto_rid)["price_source"], "departamento")
+        self.assertEqual(self.request_for(manual_rid)["price"], 19000)
+        new = self.request_for(self.reserve(dept=self.dept_b, start=80))
+        self.assertEqual((new["price"], new["price_source"]), (30000, "departamento"))
+        # El valor del departamento tiene prioridad sobre el valor habitual.
+        aseo.set_department_price(self.conn, self.dept_a, 27000)
+        self.assertEqual(self.request_for(self.reserve(start=85))["price"], 27000)
+        aseo.set_department_price(self.conn, self.dept_a, 25000)
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_department_price(self.conn, self.dept_b, -5)
+        self.assertGreaterEqual(self.scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE entity='department_price' AND entity_id=%s",
+            (self.dept_b,)), 1)
+
+    def test_19_request_price_can_become_department_price(self):
+        rid = self.reserve(dept=self.dept_b, start=90)
+        other = self.reserve(dept=self.dept_b, start=95)
+        aseo.set_request_price(self.conn, self.request_for(rid)["id"], 32000, remember=True)
+        prices = {r["department_id"]: r["price"] for r in aseo.department_prices(self.conn)}
+        self.assertEqual(prices[self.dept_b], 32000)
+        self.assertEqual(self.request_for(other)["price"], 32000)
+        self.assertEqual(self.request_for(rid)["price_source"], "manual")
+
+    # ----------------------------------------------------- llaves
+    def test_20_keys_are_tracked_per_department(self):
+        req = self.request_for(self.reserve(dept=self.dept_b, start=100))
+        a1 = aseo.take_request(self.conn, req["id"], self.w1)
+        # Sin aprobación no puede registrar que tiene las llaves.
+        with self.assertRaises(aseo.AseoError):
+            aseo.worker_receive_keys(self.conn, a1, self.w1)
+        aseo.approve_assignment(self.conn, a1)
+        k = aseo.keys_for_assignment(self.conn, a1, self.w1)
+        self.assertEqual((k["holder"], k["mine"]), ("administracion", False))
+        aseo.worker_receive_keys(self.conn, a1, self.w1)
+        self.assertTrue(aseo.keys_for_assignment(self.conn, a1, self.w1)["mine"])
+        self.assertEqual([r["department_id"] for r in aseo.my_keys(self.conn, self.w1)],
+                         [self.dept_b])
+        # Otra trabajadora no puede registrar la entrega de llaves ajenas ni ver
+        # el servicio de otra.
+        with self.assertRaises(aseo.AseoError):
+            aseo.worker_return_keys(self.conn, self.dept_b, self.w2, "conserjeria")
+        self.assertIsNone(aseo.keys_for_assignment(self.conn, a1, self.w2))
+        with self.assertRaises(aseo.AseoError):
+            aseo.worker_return_keys(self.conn, self.dept_b, self.w1, "trabajadora")
+        aseo.worker_return_keys(self.conn, self.dept_b, self.w1, "conserjeria", "Conserje Juan")
+        self.assertEqual(aseo.my_keys(self.conn, self.w1), [])
+        row = {r["department_id"]: r for r in aseo.department_keys_list(self.conn)}[self.dept_b]
+        self.assertEqual((row["holder"], row["note"]), ("conserjeria", "Conserje Juan"))
+        # La administración asigna las llaves a una trabajadora.
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_department_keys(self.conn, self.dept_b, "trabajadora")
+        aseo.set_department_keys(self.conn, self.dept_b, "trabajadora", self.w2)
+        self.assertEqual([r["department_id"] for r in aseo.my_keys(self.conn, self.w2)],
+                         [self.dept_b])
+        k = aseo.keys_for_assignment(self.conn, a1, self.w1)
+        self.assertEqual((k["mine"], k["worker_name"]), (False, "Berta"))
+        history = aseo.key_history(self.conn, self.dept_b)
+        self.assertEqual(len(history), 3)
+        self.assertEqual(history[0]["actor"], "admin")
+        self.assertEqual(history[-1]["actor"], aseo.worker_actor(self.w1))
+        # La base impide una trabajadora sin nombre o un lugar inválido.
+        with self.assertRaises(psycopg2.errors.CheckViolation):
+            self.conn.execute("UPDATE department_keys SET worker_id=NULL WHERE department_id=%s",
+                              (self.dept_b,))
+        self.conn.rollback()
+
+
 if __name__ == "__main__":
     unittest.main()

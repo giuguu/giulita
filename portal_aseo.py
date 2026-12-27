@@ -399,6 +399,7 @@ def page_inicio():
         available = aseo.available_requests(conn, WORKER["id"])
         mine = aseo.my_assignments(conn, WORKER["id"])
         income = aseo.income_summary(aseo.worker_earnings(conn, WORKER["id"]))
+        keys = aseo.my_keys(conn, WORKER["id"])
     groups = aseo.my_assignment_groups(mine, today)
     first = WORKER["full_name"].split()[0]
     st.markdown(
@@ -423,6 +424,19 @@ def page_inicio():
         my_card(upcoming[0], "home_next")
     if not working and not upcoming:
         st.info("No tienes aseos aprobados por ahora.")
+    if keys:
+        section("Llaves en tu poder")
+        with st.container(key="grid_keys"):
+            for k in keys:
+                with st.container(border=True, key=f"card_mykey_{k['department_id']}"):
+                    st.markdown(
+                        f'''<div class="job-head"><div><div class="job-title">{esc(k['name'])}</div>
+                        <div class="job-place">{esc(k['condo'])}</div></div>
+                        <span class="pill ok">Las tienes tú</span></div>'''
+                        + instructions_box("Nota", k.get("note")),
+                        unsafe_allow_html=True,
+                    )
+                    return_keys_form(k["department_id"], f"home_{k['department_id']}")
     st.write("")
     c1, c2 = st.columns(2)
     with c1:
@@ -548,6 +562,60 @@ def my_card(row, prefix):
             st.rerun()
 
 
+def return_keys_form(department_id, key):
+    """Formulario para registrar dónde dejó la trabajadora las llaves."""
+    with st.popover("Entregué las llaves", icon=":material/key_off:", width="stretch"):
+        place = st.selectbox("¿Dónde las dejaste?", aseo.KEY_RETURN_PLACES,
+                             format_func=aseo.KEY_HOLDERS.get, key=f"kp_{key}")
+        note = st.text_input("Nota (opcional)", key=f"kn_{key}",
+                             placeholder="Ej.: se las entregué al conserje Juan")
+        if st.button("Confirmar entrega", type="primary", key=f"kb_{key}", width="stretch"):
+            try:
+                with conexion() as conn:
+                    aseo.worker_return_keys(conn, department_id, WORKER["id"], place, note)
+            except aseo.AseoError as exc:
+                st.error(str(exc))
+            else:
+                st.toast("Entrega de llaves registrada.")
+                st.rerun()
+
+
+def keys_section(assignment_id):
+    """Llaves del departamento de un aseo aprobado: quién las tiene y
+    botones para registrar que las recibió o dónde las dejó."""
+    with conexion() as conn:
+        k = aseo.keys_for_assignment(conn, assignment_id, WORKER["id"])
+    if not k:
+        return
+    if k["mine"]:
+        text, css = "Las tienes tú", "ok"
+    elif k["holder"] == "trabajadora":
+        text, css = f"Las tiene {k['worker_name']}", "warn"
+    else:
+        text, css = aseo.KEY_HOLDERS.get(k["holder"], k["holder"]), ""
+    with st.container(border=True, key=f"card_keys_{assignment_id}"):
+        st.markdown(
+            f'''<div class="job-head"><div class="job-title">Llaves del departamento</div>
+            <span class="pill {css}">{esc(text)}</span></div>'''
+            + instructions_box("Nota", k.get("note"))
+            + (f'<div class="p-note">Actualizado {esc(aseo.fecha_hora(k["updated_at"]))}</div>'
+               if k.get("updated_at") else ""),
+            unsafe_allow_html=True,
+        )
+        if k["mine"]:
+            return_keys_form(k["department_id"], f"det_{assignment_id}")
+        elif st.button("Recibí las llaves", icon=":material/key:", width="stretch",
+                       key=f"keys_in_{assignment_id}"):
+            try:
+                with conexion() as conn:
+                    aseo.worker_receive_keys(conn, assignment_id, WORKER["id"])
+            except aseo.AseoError as exc:
+                st.error(str(exc))
+            else:
+                st.toast("Quedó registrado que tienes las llaves.")
+                st.rerun()
+
+
 def page_mis_aseos():
     detail = current_detail()
     if detail:
@@ -644,6 +712,8 @@ def assignment_detail(assignment_id):
         return
     if not approved:
         return
+
+    keys_section(assignment_id)
 
     if row.get("finished_at"):
         section("Tu registro del servicio")

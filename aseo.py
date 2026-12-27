@@ -72,7 +72,7 @@ PAYMENT_METHODS = ("Transferencia", "Efectivo", "Otro")
 
 PRICE_SOURCE_LABELS = {
     "liquidacion": "Liquidación de la reserva",
-    "departamento": "Valor habitual del departamento",
+    "departamento": "Valor del aseo del departamento",
     "manual": "Definido por la administración",
     "sin_precio": "Por definir",
 }
@@ -1009,8 +1009,12 @@ def update_request_details(conn, request_id, instructions, internal_notes):
             _audit(conn, "cleaning_request", req["id"], "notas_internas_editadas", {}, "admin")
 
 
-def set_request_price(conn, request_id, price):
-    """Fija el precio a mano o, con None, vuelve al precio automático."""
+def set_request_price(conn, request_id, price, remember=False):
+    """Fija el precio a mano o, con None, vuelve al precio automático. Con
+    ``remember`` el valor queda además como precio del aseo del departamento
+    para las próximas reservas."""
+    if remember:
+        ensure_prices_keys(conn)
     with _transaction(conn):
         req = _lock_request(conn, request_id)
         if req["status"] in ("finalizada", "cancelada") and price is None:
@@ -1031,6 +1035,8 @@ def set_request_price(conn, request_id, price):
         )
         _audit(conn, "cleaning_request", req["id"], "precio_actualizado",
                {"antes": req["price"], "ahora": new_price, "origen": source}, "admin")
+        if remember and price is not None and new_price > 0:
+            _upsert_department_price(conn, req["department_id"], new_price, "admin")
 
 
 def set_request_date(conn, request_id, service_date):
@@ -1983,4 +1989,248 @@ def worker_history(conn, worker_id):
         SELECT action, details, actor, created_at FROM audit_log
         WHERE entity='cleaning_worker' AND entity_id=%s
         ORDER BY created_at DESC, id DESC
+    """, (int(worker_id),)))
+
+
+# =========================================================
+# VALOR DEL ASEO POR DEPARTAMENTO Y LLAVES (migración 006)
+# =========================================================
+
+PRICES_KEYS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "006_cleaning_prices_keys.sql"
+
+KEY_HOLDERS = {
+    "administracion": "Administración",
+    "conserjeria": "Conserjería",
+    "trabajadora": "Trabajadora de aseo",
+    "propietario": "Propietario",
+    "huesped": "Huésped",
+    "otro": "Otro",
+}
+# Dónde puede dejar las llaves una trabajadora al entregarlas.
+KEY_RETURN_PLACES = ("administracion", "conserjeria", "propietario", "huesped", "otro")
+
+
+def ensure_prices_keys(conn):
+    """Crea las tablas de valor por departamento y de llaves si faltan
+    (migración 006). Al aplicarse rellena los precios que ya existen."""
+    row = _row(conn.execute("""
+        SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
+           AND to_regclass('public.department_keys') IS NOT NULL AS ready
+    """))
+    if row and row["ready"]:
+        return
+    sql = re.sub(r"^\s*(BEGIN|COMMIT);\s*$", "",
+                 PRICES_KEYS_SCHEMA.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    with _transaction(conn):
+        conn.execute(sql)
+
+
+def department_prices(conn):
+    """Departamentos activos con el valor de su aseo (None = sin definir)."""
+    ensure_prices_keys(conn)
+    return _rows(conn.execute("""
+        SELECT d.id AS department_id, d.condo, d.name, dp.price, dp.updated_at,
+               (SELECT COUNT(*) FROM cleaning_requests cr
+                 WHERE cr.department_id=d.id AND cr.status IN ('abierta', 'en_proceso')
+                   AND cr.price IS NULL) AS open_without_price
+        FROM departments d
+        LEFT JOIN cleaning_department_prices dp ON dp.department_id=d.id
+        WHERE COALESCE(d.active, 1) = 1
+        ORDER BY d.condo, d.name, d.id
+    """))
+
+
+def _refresh_department_requests(conn, department_id):
+    """Aplica el precio automático a los aseos abiertos del departamento que
+    no tienen precio fijado a mano ni dinero distribuido. Devuelve cuántos
+    cambiaron. Debe llamarse dentro de una transacción."""
+    rows = _rows(conn.execute("""
+        SELECT cr.id, cr.price, cr.price_source, cp.price AS new_price, cp.source AS new_source
+        FROM cleaning_requests cr
+        CROSS JOIN LATERAL public.cleaning_price_for(cr.origin_reservation_id, cr.department_id) cp
+        WHERE cr.department_id=%s AND cr.status IN ('abierta', 'en_proceso')
+          AND cr.price_source <> 'manual'
+          AND NOT EXISTS (
+              SELECT 1 FROM cleaning_earnings e
+              JOIN cleaning_assignments a ON a.id=e.assignment_id
+              WHERE a.request_id=cr.id
+          )
+        FOR UPDATE OF cr
+    """, (int(department_id),)))
+    changed = 0
+    for r in rows:
+        if r["new_price"] == r["price"] and r["new_source"] == r["price_source"]:
+            continue
+        conn.execute("UPDATE cleaning_requests SET price=%s, price_source=%s WHERE id=%s",
+                     (r["new_price"], r["new_source"], r["id"]))
+        _audit(conn, "cleaning_request", r["id"], "precio_actualizado",
+               {"antes": r["price"], "ahora": r["new_price"], "origen": r["new_source"]}, "sistema")
+        changed += 1
+    return changed
+
+
+def _upsert_department_price(conn, department_id, price, actor):
+    old = _row(conn.execute(
+        "SELECT price FROM cleaning_department_prices WHERE department_id=%s FOR UPDATE",
+        (int(department_id),),
+    ))
+    old_price = old["price"] if old else None
+    if price is None:
+        conn.execute("DELETE FROM cleaning_department_prices WHERE department_id=%s",
+                     (int(department_id),))
+    else:
+        conn.execute("""
+            INSERT INTO cleaning_department_prices (department_id, price, updated_at, updated_by)
+            VALUES (%s, %s, NOW(), %s)
+            ON CONFLICT (department_id) DO UPDATE
+               SET price=EXCLUDED.price, updated_at=NOW(), updated_by=EXCLUDED.updated_by
+        """, (int(department_id), int(price), actor))
+    if old_price != price:
+        _audit(conn, "department_price", int(department_id), "valor_aseo_actualizado",
+               {"antes": old_price, "ahora": price}, actor)
+    return _refresh_department_requests(conn, department_id)
+
+
+def set_department_price(conn, department_id, price, actor="admin"):
+    """Fija el valor del aseo de un departamento (None o 0 lo quita). Las
+    reservas futuras lo toman solas y los aseos abiertos sin precio manual se
+    actualizan. Devuelve cuántas solicitudes cambiaron."""
+    price = int(price) if price else None
+    if price is not None and price < 0:
+        raise AseoError("El valor del aseo no puede ser negativo.")
+    ensure_prices_keys(conn)
+    with _transaction(conn):
+        exists = _row(conn.execute("SELECT 1 AS ok FROM departments WHERE id=%s",
+                                   (int(department_id),)))
+        if not exists:
+            raise AseoError("El departamento no existe.")
+        return _upsert_department_price(conn, department_id, price, actor)
+
+
+# ---------------- Llaves
+
+def _key_row(conn, department_id, lock=False):
+    return _row(conn.execute(
+        "SELECT * FROM department_keys WHERE department_id=%s" + (" FOR UPDATE" if lock else ""),
+        (int(department_id),),
+    ))
+
+
+def _write_keys(conn, department_id, holder, worker_id, note, actor):
+    if holder not in KEY_HOLDERS:
+        raise AseoError("Elige quién tiene las llaves.")
+    if holder == "trabajadora" and not worker_id:
+        raise AseoError("Elige la trabajadora que tiene las llaves.")
+    if holder != "trabajadora":
+        worker_id = None
+    note = (note or "").strip()[:300]
+    old = _key_row(conn, department_id, lock=True)
+    conn.execute("""
+        INSERT INTO department_keys (department_id, holder, worker_id, note, updated_at, updated_by)
+        VALUES (%s, %s, %s, %s, NOW(), %s)
+        ON CONFLICT (department_id) DO UPDATE
+           SET holder=EXCLUDED.holder, worker_id=EXCLUDED.worker_id, note=EXCLUDED.note,
+               updated_at=NOW(), updated_by=EXCLUDED.updated_by
+    """, (int(department_id), holder, int(worker_id) if worker_id else None, note, actor))
+    _audit(conn, "department_keys", int(department_id), "llaves_actualizadas", {
+        "antes": old["holder"] if old else None,
+        "antes_trabajadora": old["worker_id"] if old else None,
+        "ahora": holder, "trabajadora": int(worker_id) if worker_id else None, "nota": note,
+    }, actor)
+
+
+def set_department_keys(conn, department_id, holder, worker_id=None, note="", actor="admin"):
+    """La administración registra quién tiene las llaves de un departamento."""
+    ensure_prices_keys(conn)
+    with _transaction(conn):
+        if not _row(conn.execute("SELECT 1 AS ok FROM departments WHERE id=%s",
+                                 (int(department_id),))):
+            raise AseoError("El departamento no existe.")
+        if worker_id and not _row(conn.execute(
+                "SELECT 1 AS ok FROM cleaning_workers WHERE id=%s", (int(worker_id),))):
+            raise AseoError("La trabajadora no existe.")
+        _write_keys(conn, department_id, holder, worker_id, note, actor)
+
+
+def department_keys_list(conn):
+    """Llaves de cada departamento activo (uso de la administración)."""
+    ensure_prices_keys(conn)
+    return _rows(conn.execute("""
+        SELECT d.id AS department_id, d.condo, d.name,
+               COALESCE(k.holder, 'administracion') AS holder, k.worker_id,
+               w.full_name AS worker_name, COALESCE(k.note, '') AS note,
+               k.updated_at, k.updated_by, (k.department_id IS NOT NULL) AS registered
+        FROM departments d
+        LEFT JOIN department_keys k ON k.department_id=d.id
+        LEFT JOIN cleaning_workers w ON w.id=k.worker_id
+        WHERE COALESCE(d.active, 1) = 1
+        ORDER BY d.condo, d.name, d.id
+    """))
+
+
+def key_history(conn, department_id):
+    return _rows(conn.execute("""
+        SELECT action, details, actor, created_at FROM audit_log
+        WHERE entity='department_keys' AND entity_id=%s
+        ORDER BY created_at DESC, id DESC
+    """, (int(department_id),)))
+
+
+def keys_for_assignment(conn, assignment_id, worker_id):
+    """Estado de las llaves del departamento de un servicio propio, visto por
+    la trabajadora: 'mias', 'otra' (otra trabajadora) o el lugar."""
+    ensure_prices_keys(conn)
+    row = _row(conn.execute("""
+        SELECT cr.department_id, COALESCE(k.holder, 'administracion') AS holder,
+               k.worker_id, w.full_name AS worker_name, COALESCE(k.note, '') AS note,
+               k.updated_at
+        FROM cleaning_assignments a
+        JOIN cleaning_requests cr ON cr.id=a.request_id
+        LEFT JOIN department_keys k ON k.department_id=cr.department_id
+        LEFT JOIN cleaning_workers w ON w.id=k.worker_id
+        WHERE a.id=%s AND a.worker_id=%s
+    """, (int(assignment_id), int(worker_id))))
+    if not row:
+        return None
+    row["mine"] = row["holder"] == "trabajadora" and row["worker_id"] == int(worker_id)
+    if row["holder"] == "trabajadora" and not row["mine"]:
+        row["worker_name"] = (row["worker_name"] or "otra trabajadora").split()[0]
+    return row
+
+
+def worker_receive_keys(conn, assignment_id, worker_id, note=""):
+    """La trabajadora registra que recibió las llaves del departamento de un
+    aseo aprobado suyo."""
+    ensure_prices_keys(conn)
+    with _transaction(conn):
+        a, req = _lock_assignment(conn, assignment_id)
+        if a["worker_id"] != int(worker_id):
+            raise AseoError("El servicio no existe.")
+        if a["status"] != "aprobada" or req["status"] == "cancelada":
+            raise AseoError("Solo puedes registrar llaves de aseos aprobados.")
+        _write_keys(conn, req["department_id"], "trabajadora", worker_id,
+                    note or "Recibidas por la trabajadora", worker_actor(worker_id))
+
+
+def worker_return_keys(conn, department_id, worker_id, place, note=""):
+    """La trabajadora registra dónde dejó las llaves que tenía."""
+    ensure_prices_keys(conn)
+    if place not in KEY_RETURN_PLACES:
+        raise AseoError("Elige dónde dejaste las llaves.")
+    with _transaction(conn):
+        k = _key_row(conn, department_id, lock=True)
+        if not k or k["holder"] != "trabajadora" or k["worker_id"] != int(worker_id):
+            raise AseoError("No tienes registradas las llaves de este departamento.")
+        _write_keys(conn, department_id, place, None, note, worker_actor(worker_id))
+
+
+def my_keys(conn, worker_id):
+    """Departamentos cuyas llaves tiene registradas la trabajadora."""
+    ensure_prices_keys(conn)
+    return _rows(conn.execute("""
+        SELECT d.id AS department_id, d.condo, d.name, k.note, k.updated_at
+        FROM department_keys k
+        JOIN departments d ON d.id=k.department_id
+        WHERE k.holder='trabajadora' AND k.worker_id=%s
+        ORDER BY d.condo, d.name
     """, (int(worker_id),)))
