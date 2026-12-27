@@ -37,7 +37,6 @@ from logic import (
     validate_bank_details,
 )
 import aseo_admin
-import acceso_admin
 
 LOGGER = logging.getLogger("arriendos")
 
@@ -746,10 +745,6 @@ def init_db():
 
 
 init_db()
-
-# Inicio de sesión por RUT (acceso_admin.py): sin una sesión válida solo se
-# muestra la pantalla de ingreso y no se dibuja ninguna sección del panel.
-ADMIN = acceso_admin.exigir_sesion(db_connection)
 
 # =========================================================
 # FUNCIONES
@@ -1575,7 +1570,6 @@ with st.sidebar:
 
     st.caption("Panel de administración")
     st.caption(today_cl().strftime("%d/%m/%Y"))
-    acceso_admin.menu_cuenta(ADMIN, db_connection)
 
 # =========================================================
 # INICIO
