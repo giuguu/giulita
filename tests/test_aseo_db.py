@@ -516,6 +516,55 @@ class AseoIntegrationTests(unittest.TestCase):
         self.assertEqual(self.scalar(
             "SELECT status FROM cleaning_assignments WHERE id=%s", (aid,)), "retirada")
 
+    # ----------------------------------------------------- cuentas simples
+    def test_15_default_password_and_auto_username(self):
+        wid = aseo.create_worker(self.conn, "María José Pérez")
+        worker = aseo.get_worker(self.conn, wid)
+        self.assertEqual(worker["username"], "maria")
+        self.assertTrue(worker["must_change_password"])
+        # Mismo nombre: usuario distinto. "María" con tilde también ingresa.
+        other = aseo.get_worker(self.conn, aseo.create_worker(self.conn, "María Soto"))
+        self.assertEqual(other["username"], "marias")
+        _, token = aseo.authenticate(self.conn, "María", aseo.DEFAULT_WORKER_PASSWORD)
+        # Primer ingreso: elige su clave sin repetir la inicial.
+        with self.assertRaises(aseo.AseoError):
+            aseo.change_own_password(self.conn, wid, None, aseo.DEFAULT_WORKER_PASSWORD, token)
+        aseo.change_own_password(self.conn, wid, None, "casa2027", token)
+        self.assertFalse(aseo.get_worker(self.conn, wid)["must_change_password"])
+        # Después ya no se puede cambiar sin la clave actual.
+        with self.assertRaises(aseo.AseoError):
+            aseo.change_own_password(self.conn, wid, None, "otra2028", token)
+        aseo.authenticate(self.conn, "maria", "casa2027")
+        # Restablecer vuelve a la clave inicial y obliga a cambiarla.
+        aseo.reset_worker_password(self.conn, wid)
+        self.assertTrue(aseo.get_worker(self.conn, wid)["must_change_password"])
+        aseo.authenticate(self.conn, "maria", aseo.DEFAULT_WORKER_PASSWORD)
+
+    def test_16_dismiss_hides_only_for_that_worker(self):
+        rid = self.reserve(start=40)
+        req = self.request_for(rid)
+
+        def ids(worker, dismissed=False):
+            return {r["id"] for r in aseo.available_requests(self.conn, worker, dismissed)}
+
+        aseo.dismiss_request(self.conn, req["id"], self.w3)
+        aseo.dismiss_request(self.conn, req["id"], self.w3)  # repetir no falla
+        self.assertNotIn(req["id"], ids(self.w3))
+        self.assertIn(req["id"], ids(self.w3, dismissed=True))
+        self.assertIn(req["id"], ids(self.w2))  # las demás lo siguen viendo
+        aseo.restore_request(self.conn, req["id"], self.w3)
+        self.assertIn(req["id"], ids(self.w3))
+
+    def test_17_lists_ordered_nearest_first(self):
+        for start in (60, 50, 55):
+            self.reserve(start=start)
+        board = [r["service_date"] for r in aseo.available_requests(self.conn, self.w2)]
+        self.assertEqual(board, sorted(board))
+        dates = [r["service_date"] for r in aseo.list_requests(self.conn)]
+        upcoming = [d for d in dates if d >= TODAY]
+        past = [d for d in dates if d < TODAY]
+        self.assertEqual(dates, sorted(upcoming) + sorted(past, reverse=True))
+
 
 if __name__ == "__main__":
     unittest.main()

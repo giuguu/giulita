@@ -153,8 +153,7 @@ def _requests_view():
     with c3:
         only_upcoming = st.toggle("Desde hoy", value=True, key="aseo_upcoming")
     base = upcoming if only_upcoming and choice not in ("Vencidas sin asignar", "Finalizadas") else rows
-    if only_upcoming:
-        base = sorted(base, key=lambda r: (str(r["service_date"]), r["id"]))
+    base = aseo.chronological(base, today)
     needle = search.strip().casefold()
     shown = [
         r for r in base
@@ -299,10 +298,12 @@ def _slots_section(req, assignments):
                 b1, b2 = st.columns(2)
                 with b1:
                     if st.button("Aprobar", key=f"aseo_ok_{a['id']}", type="primary",
+                                 icon=":material/check:",
                                  width="stretch"):
                         _run(aseo.approve_assignment, "Postulación aprobada.", a["id"], note)
                 with b2:
-                    if st.button("Rechazar", key=f"aseo_no_{a['id']}", width="stretch"):
+                    if st.button("Rechazar", key=f"aseo_no_{a['id']}", icon=":material/close:",
+                                 width="stretch"):
                         _run(aseo.reject_assignment, "Postulación rechazada; el cupo quedó libre.",
                              a["id"], note)
             elif a["status"] == "aprobada" and not a["finished_at"] and is_open:
@@ -562,26 +563,28 @@ def _workers_view():
         return
     with _CTX["db"]() as conn:
         workers = aseo.list_workers(conn)
+    created = st.session_state.pop("aseo_worker_created", None)
+    if created:
+        st.success(
+            f"Cuenta creada para **{created['full_name']}**. Para ingresar al portal: "
+            f"usuario **{created['username']}** y clave **{aseo.DEFAULT_WORKER_PASSWORD}**. "
+            "Al entrar por primera vez elegirá su propia clave."
+        )
     with st.expander(":material/person_add: Crear trabajadora", expanded=not workers):
         with st.form("aseo_new_worker", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            with c1:
-                name = st.text_input("Nombre completo")
-                username = st.text_input("Usuario para ingresar", placeholder="ej.: ana.perez")
-                email = st.text_input("Correo (opcional)")
-            with c2:
-                phone = st.text_input("Teléfono (opcional)")
-                password = st.text_input("Contraseña inicial", type="password")
-                repeat = st.text_input("Repite la contraseña", type="password")
-            notes = st.text_area("Notas internas (opcional)")
-            st.caption(f"Mínimo {aseo.MIN_PASSWORD_LENGTH} caracteres con letras y números. "
-                       "La trabajadora deberá cambiarla en su primer ingreso.")
+            name = st.text_input("Nombre completo")
+            st.caption("El usuario se crea a partir del nombre y la clave inicial es "
+                       f"{aseo.DEFAULT_WORKER_PASSWORD}. Teléfono, correo y notas se pueden "
+                       "agregar después en su ficha.")
             if st.form_submit_button("Crear cuenta", type="primary"):
-                if password != repeat:
-                    st.error("Las contraseñas no coinciden.")
+                try:
+                    with _CTX["db"]() as conn:
+                        new_id = aseo.create_worker(conn, name)
+                        st.session_state["aseo_worker_created"] = aseo.get_worker(conn, new_id)
+                except aseo.AseoError as exc:
+                    st.error(str(exc))
                 else:
-                    _run(aseo.create_worker, "Cuenta creada.", name, username, password,
-                         email, phone, notes)
+                    st.rerun()
     if not workers:
         st.info("Aún no hay trabajadoras registradas.")
         return
@@ -732,10 +735,11 @@ def _worker_detail(worker_id):
                     _run(aseo.set_worker_active, "Cuenta activada.", w["id"], True)
         with c2:
             with st.popover("Restablecer contraseña", width="stretch"):
-                new = st.text_input("Contraseña temporal", type="password", key=f"aseo_pw_{w['id']}")
-                st.caption("Deberá cambiarla al ingresar. Se cierran sus sesiones abiertas.")
+                st.caption(f"Su clave vuelve a ser {aseo.DEFAULT_WORKER_PASSWORD} y deberá "
+                           "elegir una nueva al ingresar. Se cierran sus sesiones abiertas.")
                 if st.button("Restablecer", key=f"aseo_pw_btn_{w['id']}", type="primary"):
-                    _run(aseo.reset_worker_password, "Contraseña restablecida.", w["id"], new)
+                    _run(aseo.reset_worker_password,
+                         f"Clave restablecida a {aseo.DEFAULT_WORKER_PASSWORD}.", w["id"])
         if history:
             with st.expander("Historial de la cuenta"):
                 for h in history:

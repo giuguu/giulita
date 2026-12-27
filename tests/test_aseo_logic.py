@@ -38,7 +38,9 @@ class PasswordTests(unittest.TestCase):
 
     def test_username(self):
         self.assertEqual(aseo.normalize_username("  Ana.Perez "), "ana.perez")
-        for bad in ("ab", "con espacio", "ñandú", "x" * 41):
+        self.assertEqual(aseo.normalize_username("María"), "maria")
+        self.assertEqual(aseo.normalize_username("ñandú"), "nandu")
+        for bad in ("ab", "con espacio", "x" * 41):
             with self.assertRaises(aseo.AseoError):
                 aseo.normalize_username(bad)
 
@@ -118,6 +120,13 @@ class StateTests(unittest.TestCase):
         self.assertEqual(len(groups["En proceso"]), 1)
         self.assertEqual(len(groups["Finalizados"]), 1)
         self.assertEqual(len(groups["Historial"]), 5)
+
+
+class OrderTests(unittest.TestCase):
+    def test_chronological_nearest_first_then_recent_past(self):
+        rows = [{"service_date": date(2026, 12, d)} for d in (20, 30, 27, 25, 29)]
+        self.assertEqual([r["service_date"].day for r in aseo.chronological(rows, TODAY)],
+                         [27, 29, 30, 25, 20])
 
 
 if __name__ == "__main__":

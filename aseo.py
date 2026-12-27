@@ -22,9 +22,11 @@ import hmac
 import json
 import re
 import secrets
+import unicodedata
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import ROUND_FLOOR, Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import psycopg2
@@ -44,6 +46,12 @@ LOCK_MINUTES = 15
 SESSION_HOURS = 12
 REMEMBER_DAYS = 14
 MIN_PASSWORD_LENGTH = 10
+# Las trabajadoras eligen su propia clave al primer ingreso: basta con 8
+# caracteres con letras y números para que sea fácil de escribir en el celular.
+WORKER_MIN_PASSWORD_LENGTH = 8
+# Clave con la que se crea (o restablece) toda cuenta de trabajadora; el
+# portal obliga a cambiarla en el primer ingreso.
+DEFAULT_WORKER_PASSWORD = "clave1234"
 
 GENERAL_ACTIVITIES = (
     "Barrido y aspirado",
@@ -105,8 +113,14 @@ class AuthError(AseoError):
 # FUNCIONES PURAS
 # =========================================================
 
+def _sin_tildes(value) -> str:
+    texto = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(c for c in texto if not unicodedata.combining(c))
+
+
 def normalize_username(value) -> str:
-    username = str(value or "").strip().lower()
+    # Acepta "María" o " Maria " al ingresar: minúsculas y sin tildes.
+    username = _sin_tildes(value).strip().lower()
     if not _USERNAME_RE.fullmatch(username):
         raise AseoError(
             "El usuario debe tener entre 3 y 40 caracteres: letras minúsculas, "
@@ -115,11 +129,11 @@ def normalize_username(value) -> str:
     return username
 
 
-def validate_password(password, username="") -> str:
+def validate_password(password, username="", min_length=MIN_PASSWORD_LENGTH) -> str:
     password = str(password or "")
-    if len(password) < MIN_PASSWORD_LENGTH:
+    if len(password) < min_length:
         raise AseoError(
-            f"La contraseña debe tener al menos {MIN_PASSWORD_LENGTH} caracteres."
+            f"La contraseña debe tener al menos {min_length} caracteres."
         )
     if len(password) > 128:
         raise AseoError("La contraseña no puede superar los 128 caracteres.")
@@ -272,6 +286,15 @@ def matches_admin_filter(req, choice, today) -> bool:
     return True
 
 
+def chronological(rows, today, key="service_date"):
+    """Primero lo de hoy en adelante, del más próximo al más lejano; después
+    lo pasado, del más reciente al más antiguo."""
+    def orden(row):
+        fecha = _as_date(row[key])
+        return (0, fecha.toordinal()) if fecha >= today else (1, -fecha.toordinal())
+    return sorted(rows, key=orden)
+
+
 def my_assignment_groups(rows, today):
     """Agrupa las asignaciones de una trabajadora en las secciones de 'Mis aseos'."""
     groups = {
@@ -300,8 +323,7 @@ def my_assignment_groups(rows, today):
                 groups["Aprobados"].append(row)
                 if _as_date(row["service_date"]) >= today:
                     groups["Próximos aseos"].append(row)
-    groups["Próximos aseos"].sort(key=lambda r: _as_date(r["service_date"]))
-    return groups
+    return {name: chronological(items, today) for name, items in groups.items()}
 
 
 def income_summary(rows):
@@ -362,6 +384,28 @@ def fecha_hora(value) -> str:
             value = value.astimezone(_TZ_CL)
         return value.strftime("%d/%m/%Y %H:%M")
     return _as_date(value).strftime("%d/%m/%Y")
+
+
+_PORTADA_URI = {}
+
+
+def portada_data_uri():
+    """Imagen de portada del panel (portada.jpg) como data URI, o None."""
+    if "uri" not in _PORTADA_URI:
+        _PORTADA_URI["uri"] = None
+        base = Path(__file__).resolve().parent
+        tipos = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                 ".webp": "image/webp"}
+        for carpeta in (base, base / "assets"):
+            if not carpeta.is_dir():
+                continue
+            for archivo in sorted(carpeta.iterdir()):
+                if (archivo.is_file() and archivo.suffix.lower() in tipos
+                        and archivo.stem.lower().startswith("portada")):
+                    datos = base64.b64encode(archivo.read_bytes()).decode("ascii")
+                    _PORTADA_URI["uri"] = f"data:{tipos[archivo.suffix.lower()]};base64,{datos}"
+                    return _PORTADA_URI["uri"]
+    return _PORTADA_URI["uri"]
 
 
 def today_cl() -> date:
@@ -570,14 +614,25 @@ def logout(conn, token):
 
 
 def change_own_password(conn, worker_id, current_password, new_password, keep_token=None):
+    """Cambia la contraseña propia.
+
+    ``current_password=None`` solo se acepta en el primer ingreso (cuenta con
+    clave inicial pendiente de cambio): la trabajadora acaba de escribirla.
+    """
     with _transaction(conn):
         row = _row(conn.execute(
-            "SELECT username, password_hash FROM cleaning_workers WHERE id=%s AND active FOR UPDATE",
+            "SELECT username, password_hash, must_change_password "
+            "FROM cleaning_workers WHERE id=%s AND active FOR UPDATE",
             (int(worker_id),),
         ))
-        if not row or not verify_password(current_password, row["password_hash"]):
+        if not row:
             raise AseoError("La contraseña actual no es correcta.")
-        validate_password(new_password, row["username"])
+        if current_password is None:
+            if not row["must_change_password"]:
+                raise AseoError("Ingresa tu contraseña actual.")
+        elif not verify_password(current_password, row["password_hash"]):
+            raise AseoError("La contraseña actual no es correcta.")
+        _validate_worker_password(new_password, row["username"])
         if verify_password(new_password, row["password_hash"]):
             raise AseoError("La nueva contraseña debe ser distinta de la actual.")
         conn.execute(
@@ -610,12 +665,57 @@ def _clean_email(email):
     return email
 
 
-def create_worker(conn, full_name, username, password, email="", phone="", notes=""):
+def _validate_worker_password(password, username):
+    validate_password(password, username, WORKER_MIN_PASSWORD_LENGTH)
+    if str(password).lower() == DEFAULT_WORKER_PASSWORD:
+        raise AseoError("Elige una contraseña distinta de la clave inicial.")
+
+
+def _initial_password(password):
+    """Clave inicial: la indicada por la administración o la clave por defecto."""
+    password = str(password or "") or DEFAULT_WORKER_PASSWORD
+    if password != DEFAULT_WORKER_PASSWORD:
+        validate_password(password, min_length=WORKER_MIN_PASSWORD_LENGTH)
+    return password
+
+
+def suggest_username(conn, full_name) -> str:
+    """Usuario para ingresar a partir del nombre: 'María José Pérez' → 'maria'.
+
+    Si ya existe (también entre cuentas desactivadas) se agrega la inicial del
+    apellido y luego un número: 'mariap', 'maria2', 'maria3'...
+    """
+    partes = [re.sub(r"[^a-z0-9]", "", _sin_tildes(p).lower())
+              for p in str(full_name or "").split()]
+    partes = [p for p in partes if p]
+    if not partes:
+        raise AseoError("Ingresa el nombre de la trabajadora.")
+    base = partes[0][:30]
+    if len(base) < 3:
+        base = (base + "".join(partes[1:]))[:30]
+    base = base.ljust(3, "1")
+    candidatos = [base]
+    if len(partes) > 1:
+        candidatos.append(base + partes[-1][0])
+    candidatos += [f"{base}{n}" for n in range(2, 100)]
+    usados = {r["username"] for r in _rows(conn.execute(
+        "SELECT username FROM cleaning_workers WHERE username LIKE %s",
+        (base + "%",),
+    ))}
+    for candidato in candidatos:
+        if candidato not in usados:
+            return candidato
+    raise AseoError("No se pudo generar un usuario: indícalo a mano.")
+
+
+def create_worker(conn, full_name, username=None, password=None, email="", phone="", notes=""):
+    """Crea la cuenta. Sin usuario se genera desde el nombre; sin contraseña se
+    usa DEFAULT_WORKER_PASSWORD. En ambos casos debe cambiarla al ingresar."""
     full_name = " ".join(str(full_name or "").split())
     if not full_name:
         raise AseoError("Ingresa el nombre completo.")
-    username = normalize_username(username)
-    validate_password(password, username)
+    username = normalize_username(username) if username else suggest_username(conn, full_name)
+    password = _initial_password(password)
     email = _clean_email(email)
     with _transaction(conn):
         worker_id = _row(conn.execute(
@@ -713,7 +813,9 @@ def set_worker_active(conn, worker_id, active):
                "cuenta_activada" if active else "cuenta_desactivada", {}, "admin")
 
 
-def reset_worker_password(conn, worker_id, password):
+def reset_worker_password(conn, worker_id, password=None):
+    """Vuelve a la clave inicial (por defecto DEFAULT_WORKER_PASSWORD)."""
+    password = _initial_password(password)
     with _transaction(conn):
         row = _row(conn.execute(
             "SELECT username FROM cleaning_workers WHERE id=%s FOR UPDATE",
@@ -721,7 +823,6 @@ def reset_worker_password(conn, worker_id, password):
         ))
         if not row:
             raise AseoError("La trabajadora no existe.")
-        validate_password(password, row["username"])
         conn.execute(
             """
             UPDATE cleaning_workers
@@ -816,7 +917,9 @@ def list_requests(conn):
                {_REQUEST_COUNTS}
         FROM cleaning_requests cr
         LEFT JOIN reservations r ON r.id=cr.reservation_id
-        ORDER BY cr.service_date DESC, cr.id DESC
+        ORDER BY (cr.service_date < {CL_TODAY}),
+                 CASE WHEN cr.service_date >= {CL_TODAY} THEN cr.service_date END,
+                 cr.service_date DESC, cr.id
     """))
 
 
@@ -1188,12 +1291,31 @@ def _auto_single_earning(conn, request_id):
 # ACCIONES DE LA TRABAJADORA
 # =========================================================
 
-def available_requests(conn, worker_id):
-    """Aseos con cupo libre que la trabajadora puede tomar.
+DISMISSALS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "005_cleaning_dismissals.sql"
+
+
+def ensure_dismissals(conn):
+    """Crea la tabla de aseos descartados si aún no existe (migración 005)."""
+    row = _row(conn.execute(
+        "SELECT to_regclass('public.cleaning_dismissals') IS NOT NULL AS ready"
+    ))
+    if row and row["ready"]:
+        return
+    sql = re.sub(r"^\s*(BEGIN|COMMIT);\s*$", "", DISMISSALS_SCHEMA.read_text(encoding="utf-8"),
+                 flags=re.MULTILINE)
+    with _transaction(conn):
+        conn.execute(sql)
+
+
+def available_requests(conn, worker_id, dismissed=False):
+    """Aseos con cupo libre que la trabajadora puede tomar, del más próximo al
+    más lejano. Con ``dismissed`` devuelve solo los que ella descartó (✗).
 
     No incluye dirección ni instrucciones de acceso: se muestran solo tras la
     aprobación.
     """
+    ensure_dismissals(conn)
+    dismissed_filter = "EXISTS" if dismissed else "NOT EXISTS"
     return _rows(conn.execute(f"""
         SELECT cr.id, cr.condo_name, cr.department_name, cr.service_date,
                cr.price, cr.slots, cr.instructions, cr.status,
@@ -1219,8 +1341,33 @@ def available_requests(conn, worker_id):
               WHERE a.request_id=cr.id AND a.worker_id=%s
                 AND a.status IN ('pendiente', 'aprobada', 'rechazada', 'cancelada')
           )
+          AND {dismissed_filter} (
+              SELECT 1 FROM cleaning_dismissals d
+              WHERE d.request_id=cr.id AND d.worker_id=%s
+          )
         ORDER BY cr.service_date, cr.condo_name, cr.department_name
-    """, (int(worker_id),)))
+    """, (int(worker_id), int(worker_id))))
+
+
+def dismiss_request(conn, request_id, worker_id):
+    """✗: oculta el aseo solo del tablero de esta trabajadora."""
+    ensure_dismissals(conn)
+    with _transaction(conn):
+        conn.execute(
+            "INSERT INTO cleaning_dismissals (worker_id, request_id) VALUES (%s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (int(worker_id), int(request_id)),
+        )
+
+
+def restore_request(conn, request_id, worker_id):
+    """Vuelve a mostrar un aseo descartado."""
+    ensure_dismissals(conn)
+    with _transaction(conn):
+        conn.execute(
+            "DELETE FROM cleaning_dismissals WHERE worker_id=%s AND request_id=%s",
+            (int(worker_id), int(request_id)),
+        )
 
 
 def take_request(conn, request_id, worker_id):
@@ -1230,6 +1377,7 @@ def take_request(conn, request_id, worker_id):
     simultáneas se ejecuten una tras otra; los índices únicos parciales y el
     trigger de cupos son la última barrera en la base.
     """
+    ensure_dismissals(conn)
     with _transaction(conn):
         worker = _row(conn.execute(
             "SELECT active FROM cleaning_workers WHERE id=%s FOR SHARE",
@@ -1274,6 +1422,10 @@ def take_request(conn, request_id, worker_id):
             """,
             (req["id"], int(worker_id), free[0]),
         ))["id"]
+        conn.execute(
+            "DELETE FROM cleaning_dismissals WHERE worker_id=%s AND request_id=%s",
+            (int(worker_id), req["id"]),
+        )
         _audit(conn, "cleaning_request", req["id"], "tomada",
                {"asignacion": assignment_id, "trabajadora": int(worker_id),
                 "cupo": free[0]}, worker_actor(worker_id))
@@ -1329,7 +1481,11 @@ _MY_ASSIGNMENTS = """
 def my_assignments(conn, worker_id):
     """Servicios de una trabajadora (solo los suyos)."""
     return _rows(conn.execute(
-        _MY_ASSIGNMENTS + " WHERE a.worker_id=%s ORDER BY cr.service_date DESC, a.id DESC",
+        _MY_ASSIGNMENTS + f"""
+        WHERE a.worker_id=%s
+        ORDER BY (cr.service_date < {CL_TODAY}),
+                 CASE WHEN cr.service_date >= {CL_TODAY} THEN cr.service_date END,
+                 cr.service_date DESC, a.id""",
         (int(worker_id),),
     ))
 

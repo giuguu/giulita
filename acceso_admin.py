@@ -262,38 +262,91 @@ def _cookie(token, max_age):
     )
 
 
-def _pantalla_base():
-    """Oculta el menú lateral en la pantalla de ingreso y centra el formulario."""
-    st.markdown(
-        """
-        <style>
-        [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
-        [data-testid="stExpandSidebarButton"] { display: none; }
-        .login-card-title { font-size: 1.45rem; font-weight: 800; margin: .4rem 0 .2rem; }
-        .login-card-sub { color: #6F5F6C; margin-bottom: 1rem; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    _, centro, _ = st.columns([1, 1.3, 1])
-    return centro
+_LOGIN_CSS = """
+<style>
+[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
+[data-testid="stExpandSidebarButton"] { display: none; }
+[data-testid="stMainBlockContainer"] { padding-top: 3.2rem; max-width: 1180px; }
+.login-hero {
+    position: relative; min-height: 540px; border-radius: 28px; overflow: hidden;
+    display: flex; flex-direction: column; justify-content: flex-end;
+    padding: 42px 40px; color: #FFFFFF;
+    background: linear-gradient(180deg, rgba(74,20,52,.05) 0%, rgba(74,20,52,.45) 45%,
+                                rgba(74,20,52,.92) 100%), var(--portada, #4A1434);
+    background-size: cover; background-position: center;
+    box-shadow: 0 24px 60px rgba(74,20,52,.22);
+}
+.login-hero .kicker { font-size: .78rem; font-weight: 700; letter-spacing: .14em;
+    text-transform: uppercase; color: #FFD6E8; margin-bottom: 10px; }
+.login-hero h1 { color: #FFFFFF; font-size: 2.7rem; font-weight: 800; line-height: 1.02;
+    letter-spacing: -.04em; margin: 0; padding: 0; }
+.login-hero p { color: #FFE9F3; font-size: 1.02rem; margin: 14px 0 0; max-width: 420px; }
+.login-side { padding: 8px 6px; }
+.login-brand { font-size: 1.25rem; font-weight: 800; color: #A92C69; letter-spacing: -.02em; }
+.login-title { font-size: 2rem; font-weight: 800; color: #2E2130; letter-spacing: -.035em;
+    line-height: 1.1; margin: 26px 0 6px; }
+.login-sub { color: #6F5F6C; font-size: 1rem; margin-bottom: 22px; }
+.login-foot { color: #8B7B88; font-size: .82rem; margin-top: 14px; text-align: center; }
+.st-key-login_card { background: #FFFFFF; border: 1px solid #E8DAE2; border-radius: 22px;
+    padding: 24px 22px 18px; box-shadow: 0 12px 32px rgba(74,20,52,.08); }
+.st-key-login_card [data-testid="stForm"] { border: 0; padding: 0; }
+.st-key-login_card input { min-height: 46px; font-size: 1rem; }
+.st-key-login_card button[kind="primaryFormSubmit"] { min-height: 48px; font-size: 1.02rem;
+    font-weight: 700; border-radius: 14px; }
+@media (max-width: 760px) {
+    [data-testid="stMainBlockContainer"] { padding-top: 2.2rem; }
+    .login-hero { min-height: 230px; padding: 26px 24px; border-radius: 22px; }
+    .login-hero h1 { font-size: 1.85rem; }
+    .login-hero p { font-size: .95rem; }
+    .login-title { font-size: 1.6rem; margin-top: 8px; }
+}
+</style>
+"""
+
+
+def _pantalla(titulo, subtitulo):
+    """Diseño de las pantallas de ingreso: portada a la izquierda (arriba en el
+    celular) y tarjeta con el formulario. Devuelve el contenedor del formulario."""
+    from aseo import portada_data_uri, today_cl, fecha_larga
+
+    st.markdown(_LOGIN_CSS, unsafe_allow_html=True)
+    portada = portada_data_uri()
+    fondo = f"url('{portada}')" if portada else "#4A1434"
+    izquierda, derecha = st.columns([1.15, 1], gap="large", vertical_alignment="center")
+    with izquierda:
+        st.markdown(
+            f'''<div class="login-hero" style="--portada: {fondo}">
+                <div class="kicker">{fecha_larga(today_cl()).capitalize()}</div>
+                <h1>Tu espacio,<br>tus reservas.</h1>
+                <p>Organiza tus departamentos, reservas, pagos y personal de aseo
+                en un solo lugar.</p>
+            </div>''',
+            unsafe_allow_html=True,
+        )
+    with derecha:
+        st.markdown(
+            f'<div class="login-side"><div class="login-brand">🌸 Arriendos</div>'
+            f'<div class="login-title">{titulo}</div>'
+            f'<div class="login-sub">{subtitulo}</div></div>',
+            unsafe_allow_html=True,
+        )
+        tarjeta = st.container(key="login_card")
+        st.markdown('<div class="login-foot">Acceso exclusivo para la administración.</div>',
+                    unsafe_allow_html=True)
+    return tarjeta
 
 
 def _formulario_ingreso(db_connection):
-    with _pantalla_base():
-        st.markdown('<div class="brand">🌸 Arriendos</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="login-card-title">Iniciar sesión</div>'
-            '<div class="login-card-sub">Panel de administración</div>',
-            unsafe_allow_html=True,
-        )
+    tarjeta = _pantalla("Hola de nuevo", "Ingresa con tu RUT para entrar al panel.")
+    with tarjeta:
         aviso = st.session_state.pop("admin_login_notice", None)
         if aviso:
             st.info(aviso)
-        with st.form("admin_login", border=True):
-            rut = st.text_input("RUT", placeholder="12.345.678-9", autocomplete="username")
+        with st.form("admin_login", border=False):
+            rut = st.text_input("RUT", placeholder="12.345.678-9", autocomplete="username",
+                                icon=":material/badge:")
             password = st.text_input("Contraseña", type="password",
-                                     autocomplete="current-password")
+                                     autocomplete="current-password", icon=":material/lock:")
             recordar = st.checkbox("Mantener la sesión iniciada en este dispositivo",
                                    value=True,
                                    help="No la marques en un computador compartido.")
@@ -312,20 +365,18 @@ def _formulario_ingreso(db_connection):
 
 
 def _formulario_primera_cuenta(db_connection):
-    with _pantalla_base():
-        st.markdown('<div class="brand">🌸 Arriendos</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="login-card-title">Crea tu cuenta de administración</div>'
-            '<div class="login-card-sub">Es la primera vez que se abre el panel. '
-            'Desde ahora se ingresará con este RUT y contraseña.</div>',
-            unsafe_allow_html=True,
-        )
-        with st.form("admin_setup", border=True):
-            nombre = st.text_input("Nombre completo")
-            rut = st.text_input("RUT", placeholder="12.345.678-9")
-            p1 = st.text_input("Contraseña", type="password",
+    tarjeta = _pantalla(
+        "Crea tu cuenta",
+        "Es la primera vez que se abre el panel. Desde ahora se ingresará con este "
+        "RUT y contraseña.",
+    )
+    with tarjeta:
+        with st.form("admin_setup", border=False):
+            nombre = st.text_input("Nombre completo", icon=":material/person:")
+            rut = st.text_input("RUT", placeholder="12.345.678-9", icon=":material/badge:")
+            p1 = st.text_input("Contraseña", type="password", icon=":material/lock:",
                                help="Al menos 10 caracteres, con letras y números.")
-            p2 = st.text_input("Repite la contraseña", type="password")
+            p2 = st.text_input("Repite la contraseña", type="password", icon=":material/lock:")
             enviado = st.form_submit_button("Crear cuenta", type="primary", width="stretch")
         if enviado:
             if p1 != p2:

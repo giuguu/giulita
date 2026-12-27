@@ -57,6 +57,30 @@ st.markdown(
     .p-hero h1 {{ color: #FFFFFF; font-size: 1.65rem; font-weight: 800; letter-spacing: -.03em; margin: 0; padding: 0; line-height: 1.15; }}
     .p-hero p {{ color: #FFE3F0; margin: 6px 0 0; font-size: .97rem; }}
     .p-section {{ font-size: 1.15rem; font-weight: 700; margin: 1.3rem 0 .4rem; }}
+    .p-login-hero {{
+        min-height: 250px; border-radius: 26px; overflow: hidden; color: #FFFFFF;
+        display: flex; flex-direction: column; justify-content: flex-end; padding: 26px 24px;
+        background: linear-gradient(180deg, rgba(74,20,52,.05) 0%, rgba(74,20,52,.5) 50%,
+                                    rgba(74,20,52,.93) 100%), var(--portada, {PLUM});
+        background-size: cover; background-position: center;
+        box-shadow: 0 18px 44px rgba(74,20,52,.2); margin-bottom: 18px;
+    }}
+    .p-login-hero .kicker {{ font-size: .74rem; font-weight: 700; letter-spacing: .13em;
+        text-transform: uppercase; color: #FFD6E8; margin-bottom: 6px; }}
+    .p-login-hero h1 {{ color: #FFFFFF; font-size: 2rem; font-weight: 800; line-height: 1.05;
+        letter-spacing: -.035em; margin: 0; padding: 0; }}
+    .p-login-hero p {{ color: #FFE9F3; margin: 8px 0 0; font-size: .98rem; }}
+    .st-key-card_login {{ border-radius: 22px !important; padding: 8px 6px !important;
+        box-shadow: 0 12px 32px rgba(74,20,52,.08); }}
+    .st-key-card_login input {{ min-height: 48px; font-size: 1.05rem; }}
+    .st-key-card_login [data-testid="stForm"] {{ border: 0; padding: 0; }}
+    .st-key-card_login button[kind="primaryFormSubmit"] {{ min-height: 52px; font-size: 1.05rem;
+        font-weight: 700; border-radius: 14px; }}
+    [class*="st-key-av_actions_"] {{ gap: .6rem; flex-wrap: nowrap; }}
+    [class*="st-key-av_actions_"] > div {{ flex: 1 1 0; min-width: 0; }}
+    [class*="st-key-av_actions_"] > div:first-child {{ flex: 2 1 0; }}
+    [class*="st-key-av_actions_"] button {{ min-height: 52px; font-size: 1.02rem; font-weight: 700;
+        border-radius: 14px; }}
     .p-note {{ color: {MUTED}; font-size: .9rem; }}
 
     .p-metrics {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 6px; }}
@@ -183,19 +207,25 @@ def assignment_pill(row):
 # =========================================================
 
 def page_login():
+    portada = aseo.portada_data_uri()
+    fondo = f"url('{portada}')" if portada else PLUM
     st.markdown(
-        '<div class="p-brand">🌸 Arriendos<small>Portal del personal de aseo</small></div>',
+        f'''<div class="p-login-hero" style="--portada: {fondo}">
+            <div class="kicker">🌸 Arriendos · Personal de aseo</div>
+            <h1>¡Hola! Qué bueno verte.</h1>
+            <p>Ingresa para ver los aseos disponibles y tus servicios.</p>
+        </div>''',
         unsafe_allow_html=True,
     )
-    st.write("")
     notice = st.session_state.pop("login_notice", None)
     if notice:
         st.info(notice)
     with st.container(border=True, key="card_login"):
-        st.markdown("#### Iniciar sesión")
-        with st.form("worker_login"):
-            username = st.text_input("Usuario", autocomplete="username")
-            password = st.text_input("Contraseña", type="password", autocomplete="current-password")
+        with st.form("worker_login", border=False):
+            username = st.text_input("Usuario", autocomplete="username", icon=":material/person:",
+                                     placeholder="Ej.: maria")
+            password = st.text_input("Contraseña", type="password", autocomplete="current-password",
+                                     icon=":material/lock:")
             remember = st.checkbox("Mantener la sesión iniciada en este teléfono", value=True,
                                    help="No la marques en un dispositivo compartido.")
             sent = st.form_submit_button("Ingresar", type="primary", width="stretch")
@@ -222,19 +252,22 @@ def page_first_password():
     st.write("")
     with st.container(border=True, key="card_first_password"):
         st.markdown(f"#### Hola, {esc(WORKER['full_name'].split()[0])}")
-        st.write("Antes de continuar, crea tu contraseña personal.")
+        st.write("Antes de continuar, elige tu propia clave.")
         st.caption(
-            f"Al menos {aseo.MIN_PASSWORD_LENGTH} caracteres, con letras y números, "
-            "y sin tu nombre de usuario."
+            f"Al menos {aseo.WORKER_MIN_PASSWORD_LENGTH} caracteres, con letras y números."
         )
-        password_form("first_password")
+        password_form("first_password", first=True)
         if st.button("Salir", width="stretch"):
             do_logout()
 
 
-def password_form(key):
+def password_form(key, first=False):
+    """Cambio de clave. En el primer ingreso no se pide la actual (la acaba de escribir)."""
     with st.form(key, clear_on_submit=True):
-        current = st.text_input("Contraseña actual", type="password", autocomplete="current-password")
+        current = None
+        if not first:
+            current = st.text_input("Contraseña actual", type="password",
+                                    autocomplete="current-password")
         new = st.text_input("Nueva contraseña", type="password", autocomplete="new-password")
         repeat = st.text_input("Repite la nueva contraseña", type="password", autocomplete="new-password")
         sent = st.form_submit_button("Guardar contraseña", type="primary", width="stretch")
@@ -342,11 +375,14 @@ def page_disponibles():
                 "cada asignación.</p></div>", unsafe_allow_html=True)
     with conexion() as conn:
         rows = aseo.available_requests(conn, WORKER["id"])
+        hidden = aseo.available_requests(conn, WORKER["id"], dismissed=True)
     if st.button("Actualizar lista", icon=":material/refresh:"):
         st.rerun()
     if not rows:
         st.info("No hay aseos disponibles en este momento. Vuelve a revisar más tarde.")
-        return
+    else:
+        st.caption("Ordenados del más próximo al más lejano. ✓ para tomarlo, "
+                   "✗ para quitarlo de tu lista.")
     for row in rows:
         with st.container(border=True, key=f"card_av_{row['id']}"):
             free = int(row["free_slots"])
@@ -374,8 +410,12 @@ def page_disponibles():
                 """,
                 unsafe_allow_html=True,
             )
-            if st.button("Tomar aseo", key=f"take_{row['id']}", type="primary",
-                         width="stretch"):
+            with st.container(horizontal=True, key=f"av_actions_{row['id']}"):
+                take = st.button("Tomar aseo", key=f"take_{row['id']}", type="primary",
+                                 icon=":material/check:", width="stretch")
+                skip = st.button("No", key=f"skip_{row['id']}", icon=":material/close:",
+                                 width="stretch", help="Quitar de mi lista")
+            if take:
                 try:
                     with conexion() as conn:
                         aid = aseo.take_request(conn, row["id"], WORKER["id"])
@@ -385,6 +425,21 @@ def page_disponibles():
                     st.session_state[DETAIL_KEY] = aid
                     st.toast("¡Listo! Quedó pendiente de aprobación.")
                     st.switch_page(PAGES["mis"])
+            if skip:
+                with conexion() as conn:
+                    aseo.dismiss_request(conn, row["id"], WORKER["id"])
+                st.toast("Lo quitaste de tu lista. Puedes recuperarlo abajo.")
+                st.rerun()
+    if hidden:
+        with st.expander(f"Aseos que quitaste de tu lista ({len(hidden)})"):
+            for row in hidden:
+                c1, c2 = st.columns([3, 2], vertical_alignment="center")
+                c1.markdown(f"**{esc(row['department_name'])}** · {esc(row['condo_name'])}  \n"
+                            f"{esc(aseo.fecha_larga(row['service_date']).capitalize())}")
+                if c2.button("Volver a mostrar", key=f"restore_{row['id']}", width="stretch"):
+                    with conexion() as conn:
+                        aseo.restore_request(conn, row["id"], WORKER["id"])
+                    st.rerun()
     st.caption("La dirección y las instrucciones de acceso se muestran cuando la "
                "administración aprueba tu postulación.")
 
