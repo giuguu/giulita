@@ -702,6 +702,66 @@ def _open_request_from_worker(request_id):
     st.session_state.aseo_view = "Solicitudes"
 
 
+def _income_cards(earnings, summary, payments):
+    """Ingresos de la trabajadora: una tarjeta por aseo, con el monto del aseo
+    y sus adicionales (sábanas, ventanas) sumados en un total."""
+    if summary["upcoming"]:
+        st.caption(f"Asignado en aseos aún no terminados: {aseo.money(summary['upcoming'])}.")
+    if not earnings:
+        st.info("Aún no tiene montos asignados.")
+    services = {}
+    for e in earnings:
+        services.setdefault(e["request_id"], []).append(e)
+    cols = st.columns(2)
+    for i, items in enumerate(services.values()):
+        base = next((e for e in items if not e.get("extra_kind")), items[0])
+        total = sum(int(e["amount"] or 0) for e in items)
+        paid = all(e["payment_id"] for e in items)
+        some_paid = any(e["payment_id"] for e in items)
+        if base["request_status"] != "finalizada":
+            pill, label = "", "Aseo no finalizado"
+        elif paid:
+            pill, label = "ok", "Pagado"
+        elif some_paid:
+            pill, label = "warn", "Pago parcial"
+        else:
+            pill, label = "warn", "Pendiente de pago"
+        lines = []
+        for e in items:
+            name = (f"Adicional {aseo.EXTRA_KINDS[e['extra_kind']].lower()}" if e.get("extra_kind")
+                    else f"Aseo (precio {aseo.money(e['price'])})")
+            state = (f" · pagado el {aseo.fecha_hora(e['paid_on'])}" if e["payment_id"] else "")
+            lines.append(
+                f"<div style='display:flex;justify-content:space-between;gap:8px'>"
+                f"<span>{esc(name)}<small style='opacity:.7'>{esc(state)}</small></span>"
+                f"<b>{aseo.money(e['amount'])}</b></div>")
+        with cols[i % 2]:
+            with st.container(border=True, key=f"aseo_inc_{base['request_id']}"):
+                st.markdown(
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px'>"
+                    f"<b>{esc(base['condo_name'])} · {esc(base['department_name'])}</b>"
+                    f"<span class='status-pill {pill}'>{esc(label)}</span></div>"
+                    f"<div style='opacity:.7;margin-bottom:6px'>"
+                    f"{esc(aseo.fecha_corta(base['service_date']))}</div>"
+                    + "".join(lines)
+                    + f"<div style='display:flex;justify-content:space-between;border-top:1px solid rgba(0,0,0,.1);"
+                    f"margin-top:6px;padding-top:6px'><span>Total</span><b>{aseo.money(total)}</b></div>",
+                    unsafe_allow_html=True,
+                )
+    if payments:
+        with st.expander(f"Pagos registrados ({len(payments)})"):
+            for p in payments:
+                voided = bool(p["voided_at"])
+                st.markdown(
+                    f'<div class="payment-row{" voided" if voided else ""}">'
+                    f"<span>{aseo.fecha_hora(p['paid_on'])} · {esc(p['method'])}"
+                    f"{(' · Ref. ' + esc(p['reference'])) if p['reference'] else ''}"
+                    f"{(' · ANULADO: ' + esc(p['void_reason'])) if voided else ''}</span>"
+                    f"<strong>{aseo.money(p['amount'])}</strong></div>",
+                    unsafe_allow_html=True,
+                )
+
+
 def _worker_detail(worker_id):
     with _CTX["db"]() as conn:
         w = aseo.get_worker(conn, worker_id)
@@ -758,32 +818,7 @@ def _worker_detail(worker_id):
                 st.button("Abrir", key=f"aseo_w_open_{s['assignment_id']}", width="stretch",
                           on_click=_open_request_from_worker, args=(int(s["request_id"]),))
     with tab_income:
-        if summary["upcoming"]:
-            st.caption(f"Asignado en aseos aún no terminados: {aseo.money(summary['upcoming'])}.")
-        for e in earnings:
-            state = ("pagado el " + aseo.fecha_hora(e["paid_on"])) if e["payment_id"] else (
-                "pendiente de pago" if e["request_status"] == "finalizada" else "aseo no finalizado")
-            if e.get("extra_kind"):
-                st.markdown(
-                    f"- {esc(aseo.fecha_corta(e['service_date']))} · {esc(e['condo_name'])} · "
-                    f"{esc(e['department_name'])} · adicional "
-                    f"{esc(aseo.EXTRA_KINDS[e['extra_kind']].lower())} · "
-                    f"**{aseo.money(e['amount'])}** · {esc(state)}"
-                )
-                continue
-            st.markdown(
-                f"- {esc(aseo.fecha_corta(e['service_date']))} · {esc(e['condo_name'])} · "
-                f"{esc(e['department_name'])} · precio {aseo.money(e['price'])} · "
-                f"le corresponde **{aseo.money(e['amount'])}** · {esc(state)}"
-            )
-        if payments:
-            st.markdown("**Pagos**")
-            for p in payments:
-                st.markdown(
-                    f"- {aseo.fecha_hora(p['paid_on'])} · {aseo.money(p['amount'])} · {esc(p['method'])}"
-                    + (f" · Ref. {esc(p['reference'])}" if p["reference"] else "")
-                    + (f" · ANULADO ({esc(p['void_reason'])})" if p["voided_at"] else "")
-                )
+        _income_cards(earnings, summary, payments)
     with tab_ratings:
         if not ratings:
             st.info("Sin calificaciones.")
