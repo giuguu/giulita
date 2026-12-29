@@ -748,7 +748,7 @@ def assignment_detail(assignment_id):
     done = {k: bool(logs[k]) for k in ("general", "windows", "laundry")}
     mark = lambda ok: "✓ " if ok else ""
     tabs = st.tabs([
-        f"{mark(done['general'])}General",
+        f"{mark(done['general'])}Limpieza",
         f"{mark(done['windows'])}Ventanas",
         f"{mark(done['laundry'])}Sábanas",
         "Terminar",
@@ -776,105 +776,88 @@ def _save(fn, assignment_id, message, **kwargs):
 
 def general_form(aid, log):
     log = log or {}
+    # Registros antiguos con actividades marcadas: se muestran como texto.
+    previous = ", ".join(list(log.get("activities") or [])
+                         + ([log["other_activities"]] if log.get("other_activities") else []))
     with st.form(f"log_general_{aid}"):
-        st.markdown("**Actividades realizadas**")
-        selected = []
-        cols = st.columns(2)
-        for i, activity in enumerate(aseo.GENERAL_ACTIVITIES):
-            with cols[i % 2]:
-                if st.checkbox(activity, value=activity in (log.get("activities") or []),
-                               key=f"log_g_{aid}_{i}"):
-                    selected.append(activity)
-        other = st.text_input("Otras actividades", value=log.get("other_activities", ""))
+        done = st.text_area("¿Qué limpiaste?", value=previous,
+                            placeholder="Ej.: baño, cocina, pisos, camas hechas y basura retirada")
         compliance = st.radio(
-            "Estado de cumplimiento", aseo.COMPLIANCE_OPTIONS, horizontal=True,
+            "¿Cómo quedó?", aseo.COMPLIANCE_OPTIONS, horizontal=True,
             index=aseo.COMPLIANCE_OPTIONS.index(log["compliance"]) if log.get("compliance") else 0,
         )
-        observations = st.text_area("Observaciones", value=log.get("observations", ""))
-        problems = st.text_area("Problemas encontrados", value=log.get("problems", ""))
-        incidents = st.text_area("Incidencias en el departamento",
-                                 value=log.get("incidents", ""),
-                                 placeholder="Daños, objetos olvidados, artefactos que no funcionan…")
-        if st.form_submit_button("Guardar limpieza general", type="primary", width="stretch"):
-            _save(aseo.save_general_log, aid, "Limpieza general guardada.",
-                  activities=selected, compliance=compliance, other_activities=other,
-                  observations=observations, problems=problems, incidents=incidents)
+        notes = st.text_area("Observaciones, problemas o daños (opcional)",
+                             value="; ".join(x for x in (log.get("observations"), log.get("problems"),
+                                                         log.get("incidents")) if x),
+                             placeholder="Ej.: llave del lavamanos gotea, huésped dejó un cargador")
+        if st.form_submit_button("Guardar limpieza", type="primary", width="stretch"):
+            _save(aseo.save_general_log, aid, "Limpieza guardada.",
+                  activities=[], compliance=compliance, other_activities=done,
+                  observations=notes, problems="", incidents="")
 
 
 def windows_form(aid, log):
     log = log or {}
     with st.form(f"log_windows_{aid}"):
         cleaned = st.radio(
-            "¿Se limpiaron las ventanas?", aseo.WINDOWS_OPTIONS, horizontal=True,
+            "¿Limpiaste las ventanas?", aseo.WINDOWS_OPTIONS, horizontal=True,
             index=aseo.WINDOWS_OPTIONS.index(log["windows_cleaned"]) if log.get("windows_cleaned") else 0,
         )
-        count = st.number_input("¿Cuántas ventanas limpiaste?", min_value=0, step=1,
-                                value=int(log.get("windows_count") or 0),
-                                help="Solo si respondiste Sí.")
-        pending = st.checkbox("Quedaron ventanas pendientes", value=bool(log.get("pending")))
-        pending_detail = st.text_input("¿Cuáles quedaron pendientes y por qué?",
-                                       value=log.get("pending_detail", ""))
-        problems = st.text_area("Problemas encontrados", value=log.get("problems", ""),
-                                placeholder="Vidrio trizado, manilla suelta, sin acceso exterior…")
-        observations = st.text_area("Observaciones", value=log.get("observations", ""))
+        count = st.number_input("¿Cuántas? (si respondiste Sí)", min_value=0, step=1,
+                                value=int(log.get("windows_count") or 0))
+        notes = st.text_input("Observaciones (opcional)",
+                              value="; ".join(x for x in (log.get("pending_detail"), log.get("problems"),
+                                                          log.get("observations")) if x),
+                              placeholder="Ej.: quedó pendiente la del living, vidrio trizado")
         if st.form_submit_button("Guardar ventanas", type="primary", width="stretch"):
-            _save(aseo.save_windows_log, aid, "Registro de ventanas guardado.",
+            _save(aseo.save_windows_log, aid, "Ventanas guardadas.",
                   windows_cleaned=cleaned, windows_count=count if cleaned == "Sí" else None,
-                  pending=pending, pending_detail=pending_detail,
-                  problems=problems, observations=observations)
+                  pending=False, pending_detail="", problems="", observations=notes)
 
 
 def laundry_form(aid, log):
     log = log or {}
     with st.form(f"log_laundry_{aid}"):
-        handled = st.checkbox("Me encargué de sábanas, toallas o lavandería en este aseo",
-                              value=bool(log.get("handled", True)))
-        st.caption("Si no te correspondió, desmarca la casilla y guarda.")
-        c1, c2 = st.columns(2)
-        with c1:
-            removed = st.checkbox("Retiré sábanas del departamento", value=bool(log.get("sheets_removed")))
-        with c2:
-            washed = st.checkbox("Lavé las sábanas", value=bool(log.get("sheets_washed")))
-        st.markdown("**Juegos de sábanas**")
-        c1, c2 = st.columns(2)
+        handled = st.toggle("Me encargué de sábanas o toallas en este aseo",
+                            value=bool(log.get("handled", True)))
         values = {}
+        st.markdown("**Sábanas** (juegos)")
+        c1, c2, c3 = st.columns(3)
         with c1:
             values["sheet_sets_removed"] = st.number_input(
-                "Retirados", min_value=0, step=1, value=int(log.get("sheet_sets_removed") or 0))
-            values["sheet_sets_to_laundry"] = st.number_input(
-                "Enviados a lavandería", min_value=0, step=1, value=int(log.get("sheet_sets_to_laundry") or 0))
+                "Retiré", min_value=0, step=1, value=int(log.get("sheet_sets_removed") or 0))
         with c2:
             values["sheet_sets_delivered"] = st.number_input(
-                "Limpios entregados", min_value=0, step=1, value=int(log.get("sheet_sets_delivered") or 0))
-            left = st.number_input(
-                "Limpios que quedan disponibles", min_value=0, step=1,
-                value=int(log.get("clean_sets_left") or 0))
+                "Puse limpios", min_value=0, step=1, value=int(log.get("sheet_sets_delivered") or 0))
+        with c3:
+            values["sheet_sets_to_laundry"] = st.number_input(
+                "A lavandería", min_value=0, step=1, value=int(log.get("sheet_sets_to_laundry") or 0))
         st.markdown("**Toallas**")
         c1, c2, c3 = st.columns(3)
         with c1:
             values["towels_removed"] = st.number_input(
-                "Retiradas", min_value=0, step=1, value=int(log.get("towels_removed") or 0))
+                "Retiré ", min_value=0, step=1, value=int(log.get("towels_removed") or 0))
         with c2:
             values["towels_delivered"] = st.number_input(
-                "Entregadas", min_value=0, step=1, value=int(log.get("towels_delivered") or 0))
+                "Puse limpias", min_value=0, step=1, value=int(log.get("towels_delivered") or 0))
         with c3:
             values["towels_to_laundry"] = st.number_input(
-                "A lavandería", min_value=0, step=1, value=int(log.get("towels_to_laundry") or 0))
-        other_laundry = st.text_input("Otros textiles enviados a lavandería",
-                                      value=log.get("other_textiles_to_laundry", ""),
-                                      placeholder="Ej.: 2 cubrecamas, 1 mantel")
-        other = st.text_input("Otros elementos textiles", value=log.get("other_textiles", ""),
-                              placeholder="Ej.: cortina de baño manchada")
-        observations = st.text_area("Observaciones", value=log.get("observations", ""))
-        if st.form_submit_button("Guardar sábanas y lavandería", type="primary", width="stretch"):
-            _save(aseo.save_laundry_log, aid, "Registro de lavandería guardado.",
-                  handled=handled, sheets_removed=removed, sheets_washed=washed,
-                  clean_sets_left=left, other_textiles_to_laundry=other_laundry,
-                  other_textiles=other, observations=observations, **values)
+                "A lavandería ", min_value=0, step=1, value=int(log.get("towels_to_laundry") or 0))
+        notes = st.text_input("Observaciones u otros textiles (opcional)",
+                              value="; ".join(x for x in (log.get("other_textiles_to_laundry"),
+                                                          log.get("other_textiles"),
+                                                          log.get("observations")) if x),
+                              placeholder="Ej.: 1 cubrecama a lavandería, funda manchada")
+        if st.form_submit_button("Guardar sábanas", type="primary", width="stretch"):
+            _save(aseo.save_laundry_log, aid, "Sábanas guardadas.",
+                  handled=handled, sheets_removed=values["sheet_sets_removed"] > 0,
+                  sheets_washed=bool(log.get("sheets_washed")),
+                  clean_sets_left=log.get("clean_sets_left"),
+                  other_textiles_to_laundry="", other_textiles="", observations=notes, **values)
 
 
 def finish_form(aid, done):
-    labels = {"general": "Limpieza general", "windows": "Ventanas", "laundry": "Sábanas y lavandería"}
+    labels = {"general": "Limpieza", "windows": "Ventanas", "laundry": "Sábanas"}
     for key, label in labels.items():
         st.markdown(f"{'✅' if done[key] else '⬜'} {label}")
     ready = all(done.values())
@@ -890,42 +873,11 @@ def finish_form(aid, done):
 
 
 def show_logs(logs):
-    g, w, l = logs["general"], logs["windows"], logs["laundry"]
-    if g:
-        with st.container(border=True, key="card_view_general"):
-            st.markdown("**Limpieza general** · " + esc(g["compliance"]))
-            st.write(", ".join(g["activities"]) or "—")
-            for label, key in (("Otras", "other_activities"), ("Observaciones", "observations"),
-                               ("Problemas", "problems"), ("Incidencias", "incidents")):
-                if g.get(key):
-                    st.caption(f"{label}: {g[key]}")
-    if w:
-        with st.container(border=True, key="card_view_windows"):
-            st.markdown(f"**Ventanas** · {esc(w['windows_cleaned'])}"
-                        + (f" · {w['windows_count']} limpiadas" if w.get("windows_count") is not None else ""))
-            if w.get("pending"):
-                st.caption(f"Pendientes: {w['pending_detail']}")
-            for label, key in (("Problemas", "problems"), ("Observaciones", "observations")):
-                if w.get(key):
-                    st.caption(f"{label}: {w[key]}")
-    if l:
-        with st.container(border=True, key="card_view_laundry"):
-            if not l["handled"]:
-                st.markdown("**Sábanas y lavandería** · No me correspondió")
-            else:
-                st.markdown("**Sábanas y lavandería**")
-                st.markdown(facts([
-                    ("Juegos retirados", l["sheet_sets_removed"]),
-                    ("Juegos a lavandería", l["sheet_sets_to_laundry"]),
-                    ("Juegos limpios entregados", l["sheet_sets_delivered"]),
-                    ("Juegos limpios disponibles", l["clean_sets_left"]),
-                    ("Toallas retiradas / entregadas / lavandería",
-                     f"{l['towels_removed']} / {l['towels_delivered']} / {l['towels_to_laundry']}"),
-                    ("Otros a lavandería", l["other_textiles_to_laundry"]),
-                    ("Otros textiles", l["other_textiles"]),
-                ]), unsafe_allow_html=True)
-            if l.get("observations"):
-                st.caption(f"Observaciones: {l['observations']}")
+    with st.container(border=True, key="card_view_logs"):
+        st.markdown("".join(
+            f"<p style='margin:0 0 .45rem'><b>{esc(title)}:</b> {esc(text)}</p>"
+            for title, text in aseo.log_summary(logs)
+        ), unsafe_allow_html=True)
 
 
 # =========================================================
@@ -959,21 +911,26 @@ def page_ingresos():
                 label, css = "Aseo cancelado", "danger"
             else:
                 label, css = "Por realizar", ""
-            with st.container(border=True, key=f"card_inc_{row['earning_id']}"):
+            extra = row.get("extra_kind")
+            card_key = f"x{row['extra_id']}" if extra else row["earning_id"]
+            title = row["department_name"] + (
+                f" · {aseo.EXTRA_KINDS[extra]} (adicional)" if extra else "")
+            rows_facts = ([("Cobro adicional", aseo.EXTRA_KINDS[extra]),
+                           ("Te corresponde", aseo.money(row['amount']))] if extra else
+                          [("Precio del servicio", aseo.money(row['price'])),
+                           ("Te corresponde", aseo.money(row['amount']))])
+            rows_facts.append(("Pagado el", aseo.fecha_hora(row['paid_on']) if row.get('paid_on') else None))
+            with st.container(border=True, key=f"card_inc_{card_key}"):
                 st.markdown(
                     f"""
                     <div class="job-head">
                         <div>
-                            <div class="job-title">{esc(row['department_name'])}</div>
+                            <div class="job-title">{esc(title)}</div>
                             <div class="job-place">{esc(row['condo_name'])} · Ingreso {esc(aseo.fecha_corta(entry_date(row)))}</div>
                         </div>
                         <span class="pill {css}">{esc(label)}</span>
                     </div>
-                    {facts([
-                        ("Precio del servicio", aseo.money(row['price'])),
-                        ("Te corresponde", aseo.money(row['amount'])),
-                        ("Pagado el", aseo.fecha_hora(row['paid_on']) if row.get('paid_on') else None),
-                    ])}
+                    {facts(rows_facts)}
                     """,
                     unsafe_allow_html=True,
                 )

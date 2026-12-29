@@ -18,6 +18,8 @@ STATE_WORKER = "aseo_selected_worker"
 
 ACTION_LABELS = {
     "creada": "Solicitud creada desde la reserva",
+    "cobro_adicional": "Cobro adicional (sábanas o ventanas)",
+    "valores_adicionales_actualizados": "Valores de sábanas y ventanas",
     "tomada": "Cupo tomado",
     "postulacion_aprobada": "Postulación aprobada",
     "postulacion_rechazada": "Postulación rechazada",
@@ -231,6 +233,8 @@ def _request_detail(request_id):
         history = aseo.request_history(conn, request_id) if req else []
         logs = {a["id"]: aseo.get_logs(conn, a["id"]) for a in assignments if a["status"] == "aprobada"}
         workers = {w["id"]: w["full_name"] for w in aseo.list_workers(conn)}
+        extras = (aseo.request_extras(conn, request_id)
+                  if req and req["status"] == "finalizada" else {})
     if st.button("← Volver a solicitudes"):
         st.session_state.pop(STATE_REQUEST, None)
         st.rerun()
@@ -285,6 +289,8 @@ def _request_detail(request_id):
         _logs_section(approved, logs)
         _ratings_section(approved)
         _distribution_section(req, approved)
+        if req["status"] == "finalizada":
+            _extras_section(req, approved, extras, logs)
     _history_section(history, workers)
     _danger_section(req)
 
@@ -406,67 +412,22 @@ def _settings_section(req):
 
 
 def _logs_section(approved, logs):
-    _section("Registros de limpieza", "cada trabajadora registra lo suyo")
-    tabs = st.tabs([a["full_name"] for a in approved])
-    for tab, a in zip(tabs, approved):
-        with tab:
-            log = logs.get(a["id"]) or {}
-            if a["finished_at"]:
-                st.success(f"Finalizado el {aseo.fecha_hora(a['finished_at'])} · {a['final_status']}"
-                           + (f" · {a['final_notes']}" if a["final_notes"] else ""))
-            elif a["started_at"]:
-                st.info(f"En proceso desde {aseo.fecha_hora(a['started_at'])}.")
-            else:
-                st.caption("Aún no inicia el servicio.")
-            g, w, l = log.get("general"), log.get("windows"), log.get("laundry")
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.markdown("**Limpieza general**")
-                if g:
-                    st.markdown(f"Cumplimiento: **{esc(g['compliance'])}**")
-                    st.caption(", ".join(g["activities"]) or "Sin actividades marcadas")
-                    for label, key in (("Otras", "other_activities"), ("Observaciones", "observations"),
-                                       ("Problemas", "problems"), ("Incidencias", "incidents")):
-                        if g.get(key):
-                            st.caption(f"{label}: {g[key]}")
-                else:
-                    st.caption("Sin registro.")
-            with c2:
-                st.markdown("**Ventanas**")
-                if w:
-                    st.markdown(f"¿Limpiadas?: **{esc(w['windows_cleaned'])}**"
-                                + (f" · {w['windows_count']}" if w["windows_count"] is not None else ""))
-                    if w["pending"]:
-                        st.caption(f"Pendientes: {w['pending_detail']}")
-                    for label, key in (("Problemas", "problems"), ("Observaciones", "observations")):
-                        if w.get(key):
-                            st.caption(f"{label}: {w[key]}")
-                else:
-                    st.caption("Sin registro.")
-            with c3:
-                st.markdown("**Sábanas y lavandería**")
-                if l and not l["handled"]:
-                    st.caption("No le correspondió en este aseo.")
-                elif l:
-                    st.markdown(
-                        f"Salieron **{l['sheet_sets_removed']}** juegos · "
-                        f"a lavandería **{l['sheet_sets_to_laundry']}** · "
-                        f"entregados limpios **{l['sheet_sets_delivered']}**"
-                        + (f" · quedan disponibles **{l['clean_sets_left']}**"
-                           if l["clean_sets_left"] is not None else "")
-                    )
-                    st.caption(
-                        f"Toallas: retiradas {l['towels_removed']} · entregadas "
-                        f"{l['towels_delivered']} · a lavandería {l['towels_to_laundry']}"
-                        + (" · sábanas lavadas" if l["sheets_washed"] else "")
-                    )
-                    for label, key in (("Otros a lavandería", "other_textiles_to_laundry"),
-                                       ("Otros textiles", "other_textiles"),
-                                       ("Observaciones", "observations")):
-                        if l.get(key):
-                            st.caption(f"{label}: {l[key]}")
-                else:
-                    st.caption("Sin registro.")
+    _section("Registro del aseo", "lo que anotó cada trabajadora")
+    for a in approved:
+        if a["finished_at"]:
+            state = (f"Terminó el {aseo.fecha_hora(a['finished_at'])} · {a['final_status']}"
+                     + (f" · {a['final_notes']}" if a["final_notes"] else ""))
+        elif a["started_at"]:
+            state = f"En proceso desde {aseo.fecha_hora(a['started_at'])}"
+        else:
+            state = "Aún no inicia"
+        lines = "".join(
+            f"<div><b>{esc(title)}:</b> {esc(text)}</div>"
+            for title, text in aseo.log_summary(logs.get(a["id"]))
+        )
+        with st.container(border=True, key=f"card_log_{a['id']}"):
+            st.markdown(f"**{esc(a['full_name'])}** · {esc(state)}{lines}",
+                        unsafe_allow_html=True)
 
 
 def _ratings_section(approved):
@@ -488,7 +449,19 @@ def _ratings_section(approved):
 
 
 def _distribution_section(req, approved):
+    if len(approved) == 1:
+        a = approved[0]
+        with st.expander(f"Pago del aseo · {a['full_name']}: "
+                         + (aseo.money(a["earning_amount"]) if a["earning_amount"] is not None
+                            else "se asigna al finalizar")):
+            st.caption("Con una sola trabajadora recibe el precio completo de forma automática.")
+            _distribution_form(req, approved)
+        return
     _section("Distribución del ingreso", "el precio es uno solo por servicio")
+    _distribution_form(req, approved)
+
+
+def _distribution_form(req, approved):
     if req["price"] is None:
         st.info("Define el precio del aseo para distribuirlo.")
         return
@@ -533,6 +506,78 @@ def _distribution_section(req, approved):
             for a, amount, pct in zip(approved, amounts, percents) if not a["payment_id"]
         ]
         _run(aseo.set_distribution, "Distribución guardada.", req["id"], items)
+
+
+def _extra_log_hint(kind, log):
+    """Lo que registró la trabajadora, para decidir el cobro adicional."""
+    if kind == "ventanas":
+        w = (log or {}).get("windows")
+        if not w:
+            return "No registró ventanas."
+        return (f"Registró: ¿limpiadas? {w['windows_cleaned']}"
+                + (f" · {w['windows_count']} ventanas" if w["windows_count"] is not None else "")
+                + (" · quedaron pendientes" if w["pending"] else ""))
+    l = (log or {}).get("laundry")
+    if not l:
+        return "No registró sábanas."
+    if not l["handled"]:
+        return "Registró que no le correspondieron sábanas."
+    return (f"Registró: salieron {l['sheet_sets_removed']} juegos · a lavandería "
+            f"{l['sheet_sets_to_laundry']} · entregados limpios {l['sheet_sets_delivered']}"
+            + (" · sábanas lavadas" if l["sheets_washed"] else ""))
+
+
+def _extras_section(req, approved, extras, logs):
+    _section("Cobros adicionales", "sábanas y ventanas se pagan aparte; tú decides")
+    st.caption("Son montos aparte del precio del aseo, para cada trabajadora. Solo los que "
+               "marques «Se paga» suman a sus ingresos y aparecen en «Pagos al personal». "
+               "El valor sugerido sale de la vista «Precios».")
+    decisions = list(aseo.EXTRA_DECISIONS)
+    for a in approved:
+        items = extras.get(a["id"]) or {}
+        summary = " · ".join(
+            f"{aseo.EXTRA_KINDS[k]}: {aseo.EXTRA_DECISIONS[x['decision']].lower()}"
+            + (f" {aseo.money(x['amount'])}" if x["decision"] == "pagar" else "")
+            for k, x in items.items() if x.get("id")
+        ) or "sin definir"
+        with st.expander(f"{a['full_name']} · {summary}"):
+            with st.form(f"aseo_extras_{a['id']}"):
+                values = {}
+                cols = st.columns(len(aseo.EXTRA_KINDS))
+                for col, (kind, label) in zip(cols, aseo.EXTRA_KINDS.items()):
+                    x = items.get(kind) or {}
+                    locked = bool(x.get("payment_id"))
+                    with col:
+                        st.markdown(f"**{label}**")
+                        st.caption(_extra_log_hint(kind, logs.get(a["id"])))
+                        amount = st.number_input(
+                            f"Monto {label.lower()} ($)", min_value=0, step=500,
+                            value=int(x.get("amount") or 0), disabled=locked,
+                            key=f"aseo_x_amt_{a['id']}_{kind}",
+                            help=("Valor sugerido: " + aseo.money(x.get("suggested"))
+                                  if x.get("suggested") else "Sin valor sugerido en «Precios»."))
+                        decision = st.radio(
+                            f"¿Pagar {label.lower()}?", decisions,
+                            index=decisions.index(x.get("decision") or "pendiente"),
+                            format_func=aseo.EXTRA_DECISIONS.get, horizontal=True,
+                            disabled=locked, key=f"aseo_x_dec_{a['id']}_{kind}")
+                        note = st.text_input(f"Nota {label.lower()}", value=x.get("note") or "",
+                                             disabled=locked, key=f"aseo_x_note_{a['id']}_{kind}")
+                        if locked:
+                            st.caption("Pagado; no se puede modificar.")
+                        else:
+                            values[kind] = (amount, decision, note)
+                if st.form_submit_button("Guardar cobros adicionales", type="primary",
+                                         disabled=not values):
+                    try:
+                        with _CTX["db"]() as conn:
+                            for kind, (amount, decision, note) in values.items():
+                                aseo.set_extra(conn, a["id"], kind, amount, decision, note)
+                    except aseo.AseoError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.toast("Cobros adicionales guardados.")
+                        st.rerun()
 
 
 def _describe(details, workers):
@@ -650,6 +695,13 @@ def _workers_view():
                 st.rerun()
 
 
+def _open_request_from_worker(request_id):
+    # Se ejecuta antes de dibujar la página: así se puede cambiar la vista
+    # (el selector «aseo_view» ya no está dibujado todavía).
+    st.session_state[STATE_REQUEST] = request_id
+    st.session_state.aseo_view = "Solicitudes"
+
+
 def _worker_detail(worker_id):
     with _CTX["db"]() as conn:
         w = aseo.get_worker(conn, worker_id)
@@ -703,16 +755,22 @@ def _worker_detail(worker_id):
                     + (f" · {s['score']}/5" if s["score"] else "")
                 )
             with cols[1]:
-                if st.button("Abrir", key=f"aseo_w_open_{s['assignment_id']}", width="stretch"):
-                    st.session_state[STATE_REQUEST] = int(s["request_id"])
-                    st.session_state.aseo_view = "Solicitudes"
-                    st.rerun()
+                st.button("Abrir", key=f"aseo_w_open_{s['assignment_id']}", width="stretch",
+                          on_click=_open_request_from_worker, args=(int(s["request_id"]),))
     with tab_income:
         if summary["upcoming"]:
             st.caption(f"Asignado en aseos aún no terminados: {aseo.money(summary['upcoming'])}.")
         for e in earnings:
             state = ("pagado el " + aseo.fecha_hora(e["paid_on"])) if e["payment_id"] else (
                 "pendiente de pago" if e["request_status"] == "finalizada" else "aseo no finalizado")
+            if e.get("extra_kind"):
+                st.markdown(
+                    f"- {esc(aseo.fecha_corta(e['service_date']))} · {esc(e['condo_name'])} · "
+                    f"{esc(e['department_name'])} · adicional "
+                    f"{esc(aseo.EXTRA_KINDS[e['extra_kind']].lower())} · "
+                    f"**{aseo.money(e['amount'])}** · {esc(state)}"
+                )
+                continue
             st.markdown(
                 f"- {esc(aseo.fecha_corta(e['service_date']))} · {esc(e['condo_name'])} · "
                 f"{esc(e['department_name'])} · precio {aseo.money(e['price'])} · "
@@ -782,7 +840,11 @@ def _worker_detail(worker_id):
 
 def _payments_view():
     with _CTX["db"]() as conn:
-        unpaid = aseo.unpaid_earnings(conn)
+        unpaid = [dict(e, key=("e", e["earning_id"]), label="Aseo")
+                  for e in aseo.unpaid_earnings(conn)]
+        unpaid += [dict(x, key=("x", x["extra_id"]), label=aseo.EXTRA_KINDS[x["kind"]])
+                   for x in aseo.unpaid_extras(conn)]
+        unpaid.sort(key=lambda i: (i["full_name"], str(i["service_date"]), i["key"]))
         payments = aseo.worker_payments(conn)
     st.caption("Pagos al personal de aseo. Están separados de los pagos de las reservas y "
                "de las liquidaciones de propietarios.")
@@ -794,14 +856,17 @@ def _payments_view():
         by_worker.setdefault((e["worker_id"], e["full_name"]), []).append(e)
     for (worker_id, name), items in by_worker.items():
         total = sum(int(i["amount"]) for i in items)
-        with st.expander(f"{name} · {aseo.money(total)} ({len(items)} aseos)"):
-            options = {i["earning_id"]: i for i in items}
+        services = sum(1 for i in items if i["key"][0] == "e")
+        extra_count = len(items) - services
+        with st.expander(f"{name} · {aseo.money(total)} ({services} aseos"
+                         + (f" y {extra_count} adicionales" if extra_count else "") + ")"):
+            options = {i["key"]: i for i in items}
             chosen = st.multiselect(
                 "Servicios a pagar", list(options), default=list(options),
-                format_func=lambda eid: (
-                    f"{aseo.fecha_corta(options[eid]['service_date'])} · "
-                    f"{options[eid]['condo_name']} · {options[eid]['department_name']} · "
-                    f"{aseo.money(options[eid]['amount'])}"
+                format_func=lambda k: (
+                    f"{aseo.fecha_corta(options[k]['service_date'])} · "
+                    f"{options[k]['condo_name']} · {options[k]['department_name']} · "
+                    f"{options[k]['label']} · {aseo.money(options[k]['amount'])}"
                 ),
                 key=f"aseo_pay_sel_{worker_id}",
             )
@@ -816,8 +881,9 @@ def _payments_view():
             amount = sum(int(options[i]["amount"]) for i in chosen)
             if st.button(f"Registrar pago de {aseo.money(amount)}", type="primary",
                          key=f"aseo_pay_btn_{worker_id}", disabled=not chosen):
-                _run(aseo.record_worker_payment, "Pago registrado.", worker_id, chosen,
-                     paid_on, method, reference)
+                _run(aseo.record_worker_payment, "Pago registrado.", worker_id,
+                     [i for t, i in chosen if t == "e"], paid_on, method, reference,
+                     extra_ids=[i for t, i in chosen if t == "x"])
     _section("Historial de pagos")
     if not payments:
         st.info("Aún no hay pagos registrados.")
@@ -828,7 +894,9 @@ def _payments_view():
             f"<span>{aseo.fecha_hora(p['paid_on'])} · {esc(p['full_name'])} · {esc(p['method'])}"
             f"{(' · Ref. ' + esc(p['reference'])) if p['reference'] else ''}</span>"
             f"<strong>{aseo.money(p['amount'])}</strong>"
-            f"<span>{p['items']} aseos{' · ANULADO' if voided else ''}</span></div>",
+            f"<span>{p['items']} aseos"
+            f"{(' · ' + str(p['extra_items']) + ' adicionales') if p.get('extra_items') else ''}"
+            f"{' · ANULADO' if voided else ''}</span></div>",
             unsafe_allow_html=True,
         )
         if not voided:
@@ -846,6 +914,7 @@ def _payments_view():
 def _prices_view():
     with _CTX["db"]() as conn:
         rows = aseo.department_prices(conn)
+        extra = aseo.extra_prices(conn)
     missing = sum(r["price"] is None for r in rows)
     _CTX["metric_grid"]([
         ("Departamentos", len(rows)),
@@ -855,12 +924,18 @@ def _prices_view():
     ], accent=True)
     st.caption("Lo que se paga por el aseo de cada departamento. Este valor manda: es el "
                "precio de todas sus solicitudes de aseo abiertas y de cada reserva nueva. "
-               "Los aseos finalizados conservan su precio. No cambia las liquidaciones.")
+               "Los aseos finalizados conservan su precio. No cambia las liquidaciones. "
+               "Sábanas y ventanas son el valor sugerido de los cobros adicionales: se "
+               "pagan aparte y solo si tú lo decides en cada aseo finalizado.")
     table = pd.DataFrame({
         "id": [r["department_id"] for r in rows],
         "Edificio": [r["condo"] or "" for r in rows],
         "Departamento": [r["name"] or "" for r in rows],
         "Valor del aseo": pd.array([r["price"] for r in rows], dtype="Int64"),
+        "Sábanas": pd.array([(extra.get(r["department_id"]) or {}).get("sheets_price")
+                             for r in rows], dtype="Int64"),
+        "Ventanas": pd.array([(extra.get(r["department_id"]) or {}).get("windows_price")
+                              for r in rows], dtype="Int64"),
         "Aseos abiertos sin precio": [int(r["open_without_price"]) for r in rows],
     })
     edited = st.data_editor(
@@ -871,6 +946,12 @@ def _prices_view():
             "Valor del aseo": st.column_config.NumberColumn(
                 "Valor del aseo", min_value=0, step=1000, format="localized",
                 help="Déjalo vacío o en 0 para quitar el valor."),
+            "Sábanas": st.column_config.NumberColumn(
+                "Sábanas (adicional)", min_value=0, step=500, format="localized",
+                help="Valor sugerido del cobro adicional de sábanas. Se paga solo si lo apruebas."),
+            "Ventanas": st.column_config.NumberColumn(
+                "Ventanas (adicional)", min_value=0, step=500, format="localized",
+                help="Valor sugerido del cobro adicional de ventanas. Se paga solo si lo apruebas."),
         },
     )
     def value(v):
@@ -879,13 +960,21 @@ def _prices_view():
     before = {int(i): value(v) for i, v in zip(table["id"], table["Valor del aseo"])}
     changes = [(int(i), value(v)) for i, v in zip(edited["id"], edited["Valor del aseo"])
                if value(v) != before.get(int(i))]
-    if st.button(f"Guardar cambios ({len(changes)})", type="primary", disabled=not changes,
-                 key="aseo_prices_save"):
+    extra_before = {int(i): (value(a), value(b)) for i, a, b in
+                    zip(table["id"], table["Sábanas"], table["Ventanas"])}
+    extra_changes = [(int(i), value(a), value(b)) for i, a, b in
+                     zip(edited["id"], edited["Sábanas"], edited["Ventanas"])
+                     if (value(a), value(b)) != extra_before.get(int(i))]
+    total_changes = len(changes) + len(extra_changes)
+    if st.button(f"Guardar cambios ({total_changes})", type="primary",
+                 disabled=not total_changes, key="aseo_prices_save"):
         updated = 0
         try:
             with _CTX["db"]() as conn:
                 for dept_id, value in changes:
                     updated += aseo.set_department_price(conn, dept_id, value)
+                for dept_id, sheets, windows in extra_changes:
+                    aseo.set_extra_prices(conn, dept_id, sheets, windows)
         except aseo.AseoError as exc:
             st.error(str(exc))
         else:

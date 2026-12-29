@@ -354,7 +354,8 @@ def income_summary(rows):
     for row in rows:
         amount = int(row.get("amount") or 0)
         if row.get("request_status") == "finalizada":
-            summary["services_done"] += 1
+            if not row.get("extra_kind"):  # sábanas y ventanas no son aseos aparte
+                summary["services_done"] += 1
             summary["generated"] += amount
             if row.get("payment_id"):
                 summary["paid"] += amount
@@ -1588,7 +1589,7 @@ def save_general_log(conn, assignment_id, worker_id, *, activities, compliance,
     if compliance not in COMPLIANCE_OPTIONS:
         raise AseoError("Indica el estado de cumplimiento de la limpieza.")
     if compliance != "No realizado" and not activities and not _text(other_activities):
-        raise AseoError("Marca al menos una actividad realizada.")
+        raise AseoError("Escribe qué limpiaste.")
     with _transaction(conn):
         a, req = _own_working_assignment(conn, assignment_id, worker_id)
         _mark_started(conn, a, req, worker_id)
@@ -1710,6 +1711,47 @@ def save_laundry_log(conn, assignment_id, worker_id, *, handled, sheets_removed=
         _audit(conn, "cleaning_request", req["id"], "registro_lavanderia",
                {"asignacion": a["id"], "trabajadora": a["worker_id"],
                 "se_encargo": bool(handled), **values}, worker_actor(worker_id))
+
+
+def _join(*parts):
+    return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+def log_summary(logs):
+    """Los tres registros de una trabajadora en frases cortas, para leerlos
+    de un vistazo: [(sección, texto)]. Sección sin registro: «Sin registro»."""
+    logs = logs or {}
+    g, w, l = logs.get("general"), logs.get("windows"), logs.get("laundry")
+    out = []
+    if g:
+        done = ", ".join(list(g["activities"] or []) + ([g["other_activities"]] if g["other_activities"] else []))
+        notes = "; ".join(x for x in (g["observations"], g["problems"], g["incidents"]) if x)
+        out.append(("Limpieza", _join(f"{g['compliance']}.", f"{done}." if done else "",
+                                      f"Notas: {notes}." if notes else "")))
+    else:
+        out.append(("Limpieza", "Sin registro."))
+    if w:
+        text = w["windows_cleaned"] + (f", {w['windows_count']} ventanas" if w["windows_count"] else "")
+        notes = "; ".join(x for x in (w["pending_detail"] if w["pending"] else "",
+                                      w["problems"], w["observations"]) if x)
+        out.append(("Ventanas", _join(f"{text}.", f"Notas: {notes}." if notes else "")))
+    else:
+        out.append(("Ventanas", "Sin registro."))
+    if l and not l["handled"]:
+        out.append(("Sábanas", "No le correspondió." + (f" Notas: {l['observations']}." if l["observations"] else "")))
+    elif l:
+        notes = "; ".join(x for x in (l["other_textiles_to_laundry"], l["other_textiles"],
+                                      l["observations"]) if x)
+        towels = (l["towels_removed"], l["towels_delivered"], l["towels_to_laundry"])
+        out.append(("Sábanas", _join(
+            f"{l['sheet_sets_removed']} juegos retirados, {l['sheet_sets_delivered']} "
+            f"limpios puestos, {l['sheet_sets_to_laundry']} a lavandería.",
+            (f"Toallas: {towels[0]} retiradas, {towels[1]} puestas, {towels[2]} a lavandería."
+             if any(towels) else ""),
+            f"Notas: {notes}." if notes else "")))
+    else:
+        out.append(("Sábanas", "Sin registro."))
+    return out
 
 
 def get_logs(conn, assignment_id):
@@ -1866,27 +1908,50 @@ def set_distribution(conn, request_id, items):
 
 
 def worker_earnings(conn, worker_id):
+    """Ingresos de una trabajadora: lo que le corresponde de cada aseo y los
+    cobros adicionales (sábanas, ventanas) que la administradora decidió
+    pagar. Los adicionales traen extra_kind; el monto del aseo, None."""
+    ensure_prices_keys(conn)
     return _rows(conn.execute("""
-        SELECT e.id AS earning_id, e.amount, e.percent, e.payment_id,
-               p.paid_on, p.method AS payment_method, p.reference AS payment_reference,
-               a.id AS assignment_id, cr.id AS request_id, cr.price,
-               cr.status AS request_status, cr.service_date, cr.condo_name,
-               cr.department_name, cr.finished_at, r.check_in
-        FROM cleaning_earnings e
-        JOIN cleaning_assignments a ON a.id=e.assignment_id
-        JOIN cleaning_requests cr ON cr.id=a.request_id
-        LEFT JOIN reservations r ON r.id=cr.reservation_id
-        LEFT JOIN cleaning_worker_payments p ON p.id=e.payment_id
-        WHERE a.worker_id=%s
-        ORDER BY cr.service_date DESC, e.id DESC
-    """, (int(worker_id),)))
+        SELECT * FROM (
+            SELECT e.id AS earning_id, NULL::BIGINT AS extra_id, NULL::TEXT AS extra_kind,
+                   e.amount, e.percent, e.payment_id,
+                   p.paid_on, p.method AS payment_method, p.reference AS payment_reference,
+                   a.id AS assignment_id, cr.id AS request_id, cr.price,
+                   cr.status AS request_status, cr.service_date, cr.condo_name,
+                   cr.department_name, cr.finished_at, r.check_in
+            FROM cleaning_earnings e
+            JOIN cleaning_assignments a ON a.id=e.assignment_id
+            JOIN cleaning_requests cr ON cr.id=a.request_id
+            LEFT JOIN reservations r ON r.id=cr.reservation_id
+            LEFT JOIN cleaning_worker_payments p ON p.id=e.payment_id
+            WHERE a.worker_id=%s
+            UNION ALL
+            SELECT NULL, x.id, x.kind, x.amount, NULL, x.payment_id,
+                   p.paid_on, p.method, p.reference,
+                   a.id, cr.id, cr.price, cr.status, cr.service_date, cr.condo_name,
+                   cr.department_name, cr.finished_at, r.check_in
+            FROM cleaning_extras x
+            JOIN cleaning_assignments a ON a.id=x.assignment_id
+            JOIN cleaning_requests cr ON cr.id=a.request_id
+            LEFT JOIN reservations r ON r.id=cr.reservation_id
+            LEFT JOIN cleaning_worker_payments p ON p.id=x.payment_id
+            WHERE a.worker_id=%s AND x.decision='pagar' AND x.amount > 0
+        ) t
+        ORDER BY service_date DESC, request_id DESC, extra_kind NULLS FIRST
+    """, (int(worker_id), int(worker_id))))
 
 
 def record_worker_payment(conn, worker_id, earning_ids, paid_on, method="Transferencia",
-                          reference="", notes=""):
+                          reference="", notes="", extra_ids=()):
+    """Registra un pago a una trabajadora por montos de aseos (earning_ids)
+    y por cobros adicionales marcados «pagar» (extra_ids)."""
     ids = sorted({int(i) for i in earning_ids})
-    if not ids:
+    xids = sorted({int(i) for i in extra_ids})
+    if not ids and not xids:
         raise AseoError("Selecciona al menos un servicio por pagar.")
+    if xids:
+        ensure_prices_keys(conn)
     with _transaction(conn):
         rows = _rows(conn.execute(
             """
@@ -1898,17 +1963,30 @@ def record_worker_payment(conn, worker_id, earning_ids, paid_on, method="Transfe
             FOR UPDATE OF e
             """,
             (ids,),
-        ))
-        if len(rows) != len(ids):
+        )) if ids else []
+        extras = _rows(conn.execute(
+            """
+            SELECT x.id, x.amount, x.payment_id, x.decision, a.worker_id, cr.status
+            FROM cleaning_extras x
+            JOIN cleaning_assignments a ON a.id=x.assignment_id
+            JOIN cleaning_requests cr ON cr.id=a.request_id
+            WHERE x.id = ANY(%s)
+            FOR UPDATE OF x
+            """,
+            (xids,),
+        )) if xids else []
+        if len(rows) != len(ids) or len(extras) != len(xids):
             raise AseoError("Uno de los montos ya no existe. Actualiza la pantalla.")
-        for row in rows:
+        for row in rows + extras:
             if row["worker_id"] != int(worker_id):
                 raise AseoError("Los montos seleccionados no son de esta trabajadora.")
             if row["payment_id"]:
                 raise AseoError("Uno de los servicios ya fue pagado.")
             if row["status"] != "finalizada":
                 raise AseoError("Solo se pagan servicios finalizados.")
-        total = sum(int(r["amount"]) for r in rows)
+        if any(x["decision"] != "pagar" for x in extras):
+            raise AseoError("Solo se pagan los cobros adicionales que marcaste «Se paga».")
+        total = sum(int(r["amount"]) for r in rows + extras)
         if total <= 0:
             raise AseoError("El total a pagar debe ser mayor que cero.")
         payment_id = _row(conn.execute(
@@ -1920,12 +1998,20 @@ def record_worker_payment(conn, worker_id, earning_ids, paid_on, method="Transfe
             (int(worker_id), total, paid_on, _text(method) or "Transferencia",
              _text(reference), _text(notes)),
         ))["id"]
-        conn.execute(
-            "UPDATE cleaning_earnings SET payment_id=%s WHERE id = ANY(%s)",
-            (payment_id, ids),
-        )
-        _audit(conn, "cleaning_worker", int(worker_id), "pago_registrado",
-               {"pago": payment_id, "monto": total, "ingresos": ids}, "admin")
+        if ids:
+            conn.execute(
+                "UPDATE cleaning_earnings SET payment_id=%s WHERE id = ANY(%s)",
+                (payment_id, ids),
+            )
+        if xids:
+            conn.execute(
+                "UPDATE cleaning_extras SET payment_id=%s WHERE id = ANY(%s)",
+                (payment_id, xids),
+            )
+        details = {"pago": payment_id, "monto": total, "ingresos": ids}
+        if xids:
+            details["adicionales"] = xids
+        _audit(conn, "cleaning_worker", int(worker_id), "pago_registrado", details, "admin")
     return payment_id
 
 
@@ -1952,17 +2038,23 @@ def void_worker_payment(conn, payment_id, reason):
         conn.execute(
             "UPDATE cleaning_earnings SET payment_id=NULL WHERE payment_id=%s", (pay["id"],)
         )
+        if _row(conn.execute("SELECT to_regclass('public.cleaning_extras') IS NOT NULL AS ok"))["ok"]:
+            conn.execute(
+                "UPDATE cleaning_extras SET payment_id=NULL WHERE payment_id=%s", (pay["id"],)
+            )
         _audit(conn, "cleaning_worker", pay["worker_id"], "pago_anulado",
                {"pago": pay["id"], "monto": pay["amount"], "ingresos": ids,
                 "motivo": reason}, "admin")
 
 
 def worker_payments(conn, worker_id=None):
+    ensure_prices_keys(conn)
     where = "WHERE p.worker_id=%s" if worker_id is not None else ""
     params = (int(worker_id),) if worker_id is not None else ()
     return _rows(conn.execute(f"""
         SELECT p.*, w.full_name,
-               (SELECT COUNT(*) FROM cleaning_earnings e WHERE e.payment_id=p.id) AS items
+               (SELECT COUNT(*) FROM cleaning_earnings e WHERE e.payment_id=p.id) AS items,
+               (SELECT COUNT(*) FROM cleaning_extras x WHERE x.payment_id=p.id) AS extra_items
         FROM cleaning_worker_payments p
         JOIN cleaning_workers w ON w.id=p.worker_id
         {where}
@@ -1982,6 +2074,140 @@ def unpaid_earnings(conn):
         WHERE e.payment_id IS NULL AND cr.status='finalizada' AND e.amount > 0
         ORDER BY w.full_name, cr.service_date
     """))
+
+
+def unpaid_extras(conn):
+    """Cobros adicionales marcados «Se paga» y aún sin pagar (admin)."""
+    ensure_prices_keys(conn)
+    return _rows(conn.execute("""
+        SELECT x.id AS extra_id, x.kind, x.amount, a.worker_id, w.full_name,
+               cr.service_date, cr.condo_name, cr.department_name, cr.id AS request_id
+        FROM cleaning_extras x
+        JOIN cleaning_assignments a ON a.id=x.assignment_id
+        JOIN cleaning_workers w ON w.id=a.worker_id
+        JOIN cleaning_requests cr ON cr.id=a.request_id
+        WHERE x.payment_id IS NULL AND x.decision='pagar' AND x.amount > 0
+          AND cr.status='finalizada'
+        ORDER BY w.full_name, cr.service_date, x.kind
+    """))
+
+
+def extra_prices(conn):
+    """Valor sugerido de sábanas y ventanas por departamento: {id: fila}."""
+    ensure_prices_keys(conn)
+    return {r["department_id"]: r for r in _rows(conn.execute(
+        "SELECT department_id, sheets_price, windows_price FROM cleaning_extra_prices"
+    ))}
+
+
+def set_extra_prices(conn, department_id, sheets_price, windows_price, actor="admin"):
+    """Fija el valor sugerido de sábanas y de ventanas de un departamento
+    (None o 0 lo deja sin valor). No cambia ningún cobro ya definido."""
+    def clean(v):
+        v = int(v) if v else None
+        if v is not None and v < 0:
+            raise AseoError("Los valores no pueden ser negativos.")
+        return v
+    sheets_price, windows_price = clean(sheets_price), clean(windows_price)
+    ensure_prices_keys(conn)
+    with _transaction(conn):
+        if not _row(conn.execute("SELECT 1 AS ok FROM departments WHERE id=%s",
+                                 (int(department_id),))):
+            raise AseoError("El departamento no existe.")
+        old = _row(conn.execute(
+            "SELECT sheets_price, windows_price FROM cleaning_extra_prices "
+            "WHERE department_id=%s FOR UPDATE", (int(department_id),)))
+        before = (old["sheets_price"], old["windows_price"]) if old else (None, None)
+        if before == (sheets_price, windows_price):
+            return False
+        conn.execute("""
+            INSERT INTO cleaning_extra_prices
+                (department_id, sheets_price, windows_price, updated_at, updated_by)
+            VALUES (%s, %s, %s, NOW(), %s)
+            ON CONFLICT (department_id) DO UPDATE
+               SET sheets_price=EXCLUDED.sheets_price, windows_price=EXCLUDED.windows_price,
+                   updated_at=NOW(), updated_by=EXCLUDED.updated_by
+        """, (int(department_id), sheets_price, windows_price, actor))
+        _audit(conn, "department_price", int(department_id), "valores_adicionales_actualizados",
+               {"sabanas_antes": before[0], "sabanas": sheets_price,
+                "ventanas_antes": before[1], "ventanas": windows_price}, actor)
+    return True
+
+
+def request_extras(conn, request_id):
+    """Cobros adicionales de cada trabajadora aprobada de un aseo:
+    {assignment_id: {kind: fila}}. Si aún no se definió, la fila trae el
+    valor sugerido del departamento y decision 'pendiente' sin id."""
+    ensure_prices_keys(conn)
+    req = _row(conn.execute(
+        "SELECT department_id FROM cleaning_requests WHERE id=%s", (int(request_id),)))
+    if not req:
+        return {}
+    suggested = extra_prices(conn).get(req["department_id"]) or {}
+    defaults = {"sabanas": suggested.get("sheets_price"),
+                "ventanas": suggested.get("windows_price")}
+    saved = _rows(conn.execute("""
+        SELECT x.* FROM cleaning_extras x
+        JOIN cleaning_assignments a ON a.id=x.assignment_id
+        WHERE a.request_id=%s
+    """, (int(request_id),)))
+    approved = _rows(conn.execute(
+        "SELECT id FROM cleaning_assignments WHERE request_id=%s AND status='aprobada' ORDER BY slot_number, id",
+        (int(request_id),)))
+    out = {}
+    for a in approved:
+        out[a["id"]] = {
+            kind: {"id": None, "assignment_id": a["id"], "kind": kind,
+                   "amount": defaults[kind], "decision": "pendiente", "note": "",
+                   "payment_id": None, "decided_at": None, "suggested": defaults[kind]}
+            for kind in EXTRA_KINDS
+        }
+    for x in saved:
+        if x["assignment_id"] in out:
+            x["suggested"] = defaults[x["kind"]]
+            out[x["assignment_id"]][x["kind"]] = x
+    return out
+
+
+def set_extra(conn, assignment_id, kind, amount, decision, note=""):
+    """La administradora define un cobro adicional (sábanas o ventanas) de
+    una trabajadora en un aseo finalizado y decide si se paga."""
+    if kind not in EXTRA_KINDS:
+        raise AseoError("Tipo de cobro adicional no válido.")
+    if decision not in EXTRA_DECISIONS:
+        raise AseoError("Elige si se paga o no.")
+    amount = int(amount or 0)
+    if amount < 0:
+        raise AseoError("El monto no puede ser negativo.")
+    if decision == "pagar" and amount <= 0:
+        raise AseoError(f"Indica el monto de {EXTRA_KINDS[kind].lower()} para pagarlo.")
+    ensure_prices_keys(conn)
+    with _transaction(conn):
+        a, req = _lock_assignment(conn, assignment_id)
+        if a["status"] != "aprobada":
+            raise AseoError("Solo se definen cobros para trabajadoras aprobadas.")
+        if req["status"] != "finalizada":
+            raise AseoError("Los cobros adicionales se definen cuando el aseo está finalizado.")
+        old = _row(conn.execute(
+            "SELECT * FROM cleaning_extras WHERE assignment_id=%s AND kind=%s FOR UPDATE",
+            (int(assignment_id), kind)))
+        if old and old["payment_id"]:
+            raise AseoError("Ese cobro ya fue pagado; anula el pago para cambiarlo.")
+        if old and (old["amount"], old["decision"], old["note"]) == (amount, decision, _text(note)):
+            return False
+        conn.execute("""
+            INSERT INTO cleaning_extras (assignment_id, kind, amount, decision, note, decided_at)
+            VALUES (%s, %s, %s, %s, %s, CASE WHEN %s <> 'pendiente' THEN NOW() END)
+            ON CONFLICT (assignment_id, kind) DO UPDATE
+               SET amount=EXCLUDED.amount, decision=EXCLUDED.decision, note=EXCLUDED.note,
+                   decided_at=EXCLUDED.decided_at
+        """, (int(assignment_id), kind, amount, decision, _text(note), decision))
+        _audit(conn, "cleaning_request", req["id"], "cobro_adicional", {
+            "asignacion": int(assignment_id), "trabajadora": a["worker_id"],
+            "tipo": kind, "monto": amount, "decision": decision,
+            "antes": ({"monto": old["amount"], "decision": old["decision"]} if old else None),
+        }, "admin")
+    return True
 
 
 def worker_history(conn, worker_id):
@@ -2015,6 +2241,11 @@ PANEL_PRICES_SCHEMA = Path(__file__).resolve().parent / "migrations" / "007_pric
 PROTECTION_SCHEMA = Path(__file__).resolve().parent / "migrations" / "008_data_protection.sql"
 FREE_CANCELLED_SCHEMA = (Path(__file__).resolve().parent / "migrations"
                          / "009_cancelled_reservations_free_dates.sql")
+EXTRAS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "010_cleaning_extras.sql"
+
+# Cobros adicionales de un aseo finalizado (migración 010).
+EXTRA_KINDS = {"sabanas": "Sábanas", "ventanas": "Ventanas"}
+EXTRA_DECISIONS = {"pendiente": "Por decidir", "pagar": "Se paga", "no_pagar": "No se paga"}
 
 # Confirmación de borrado (migración 008): solo una acción que la
 # administradora confirma en el panel la envía, dentro de su transacción.
@@ -2031,8 +2262,9 @@ def _apply_sql_file(conn, path):
 def ensure_prices_keys(conn):
     """Crea las tablas de valor por departamento y de llaves si faltan
     (migración 006), deja el panel «Precios» como única fuente del precio
-    (migración 007) activa la protección contra borrados (migración 008) y hace que las
-    reservas canceladas liberen sus fechas (migración 009).
+    (migración 007) activa la protección contra borrados (migración 008), hace que las
+    reservas canceladas liberen sus fechas (migración 009) y crea los cobros
+    adicionales de sábanas y ventanas (migración 010).
     Cada paso se aplica una sola vez."""
     row = _row(conn.execute("""
         SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
@@ -2062,6 +2294,11 @@ def ensure_prices_keys(conn):
     """))
     if row and row["counts_cancelled"]:
         _apply_sql_file(conn, FREE_CANCELLED_SCHEMA)
+    row = _row(conn.execute(
+        "SELECT to_regclass('public.cleaning_extras') IS NOT NULL AS ready"
+    ))
+    if not (row and row["ready"]):
+        _apply_sql_file(conn, EXTRAS_SCHEMA)
 
 
 def department_prices(conn):

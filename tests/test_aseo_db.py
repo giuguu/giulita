@@ -718,6 +718,56 @@ class AseoIntegrationTests(unittest.TestCase):
         # Aplicarla de nuevo no hace nada.
         aseo.ensure_prices_keys(self.conn)
 
+    def test_25_extras_sheets_and_windows_paid_only_if_admin_decides(self):
+        aseo.set_extra_prices(self.conn, self.dept_a, 5000, 3000)
+        rid = self.reserve(start=230)
+        req_id = self.request_for(rid)["id"]
+        aid = aseo.take_request(self.conn, req_id, self.w3)
+        aseo.approve_assignment(self.conn, aid)
+        with self.assertRaises(aseo.AseoError):  # aún no finaliza
+            aseo.set_extra(self.conn, aid, "sabanas", 5000, "pagar")
+        aseo.start_service(self.conn, aid, self.w3)
+        self.complete_logs(aid, self.w3)
+        aseo.finish_service(self.conn, aid, self.w3, "Completado")
+        extras = aseo.request_extras(self.conn, req_id)[aid]
+        self.assertEqual(extras["sabanas"]["amount"], 5000)  # valor sugerido
+        self.assertEqual(extras["ventanas"]["decision"], "pendiente")
+        # Sin decisión no suma nada a sus ingresos.
+        before = aseo.income_summary(aseo.worker_earnings(self.conn, self.w3))
+        aseo.set_extra(self.conn, aid, "sabanas", 6000, "pagar", "3 juegos")
+        aseo.set_extra(self.conn, aid, "ventanas", 3000, "no_pagar")
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_extra(self.conn, aid, "ventanas", 0, "pagar")
+        rows = aseo.worker_earnings(self.conn, self.w3)
+        mine = [r for r in rows if r["request_id"] == req_id]
+        self.assertEqual(sorted((r["extra_kind"] or "", r["amount"]) for r in mine),
+                         [("", 25000), ("sabanas", 6000)])
+        after = aseo.income_summary(rows)
+        self.assertEqual(after["generated"] - before["generated"], 6000)
+        self.assertEqual(after["services_done"], before["services_done"])
+        # El precio del aseo no cambia por los adicionales.
+        self.assertEqual(aseo.get_request(self.conn, req_id)["price"], 25000)
+        unpaid = [x for x in aseo.unpaid_extras(self.conn) if x["request_id"] == req_id]
+        self.assertEqual([(x["kind"], x["amount"]) for x in unpaid], [("sabanas", 6000)])
+        windows_id = self.scalar("SELECT id FROM cleaning_extras WHERE assignment_id=%s "
+                                 "AND kind='ventanas'", (aid,))
+        with self.assertRaises(aseo.AseoError):  # «No se paga» no entra en un pago
+            aseo.record_worker_payment(self.conn, self.w3, [], TODAY, extra_ids=[windows_id])
+        earning = [r for r in mine if not r["extra_kind"]][0]["earning_id"]
+        pay = aseo.record_worker_payment(self.conn, self.w3, [earning], TODAY,
+                                         extra_ids=[unpaid[0]["extra_id"]])
+        self.assertEqual(self.scalar("SELECT amount FROM cleaning_worker_payments WHERE id=%s",
+                                     (pay,)), 31000)
+        with self.assertRaises(aseo.AseoError):  # pagado: no se cambia
+            aseo.set_extra(self.conn, aid, "sabanas", 1000, "no_pagar")
+        with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+            self.conn.execute(aseo.CONFIRM_DELETE_SQL)
+            self.conn.execute("DELETE FROM cleaning_extras WHERE id=%s", (unpaid[0]["extra_id"],))
+        self.conn.rollback()
+        aseo.void_worker_payment(self.conn, pay, "prueba")
+        self.assertIsNone(self.scalar("SELECT payment_id FROM cleaning_extras WHERE id=%s",
+                                      (unpaid[0]["extra_id"],)))
+
     def test_22_data_cannot_be_deleted_or_reset_without_confirmation(self):
         aseo.ensure_prices_keys(self.conn)  # aplica la migración 008
         rid = self.reserve(dept=self.dept_b, start=120)
