@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 import aseo
+import aseo_pdf
 
 STATE_REQUEST = "aseo_selected_request"
 STATE_WORKER = "aseo_selected_worker"
@@ -702,6 +703,30 @@ def _open_request_from_worker(request_id):
     st.session_state.aseo_view = "Solicitudes"
 
 
+@st.cache_data(show_spinner=False, max_entries=64)
+def _pending_pdf(worker_name, items, issued):
+    return aseo_pdf.pending_statement_pdf(worker_name, items, issued)
+
+
+def _pending_pdf_button(worker_id, worker_name, items, place):
+    """Descarga la liquidación con todo lo pendiente de pago de la trabajadora."""
+    if not items:
+        return
+    issued = aseo.today_cl()
+    try:
+        data = _pending_pdf(worker_name, items, issued)
+    except ImportError:
+        st.caption("Falta ReportLab para descargar PDFs.")
+        return
+    st.download_button(
+        "Descargar liquidación en PDF", data=data,
+        file_name=aseo_pdf.pending_filename(worker_name, issued),
+        mime="application/pdf", key=f"aseo_pdf_{place}_{worker_id}",
+        help="Incluye todos los aseos y adicionales pendientes de pago.",
+        width="stretch",
+    )
+
+
 def _income_cards(earnings, summary, payments):
     """Ingresos de la trabajadora: una tarjeta por aseo, con el monto del aseo
     y sus adicionales (sábanas, ventanas) sumados en un total."""
@@ -818,6 +843,10 @@ def _worker_detail(worker_id):
                 st.button("Abrir", key=f"aseo_w_open_{s['assignment_id']}", width="stretch",
                           on_click=_open_request_from_worker, args=(int(s["request_id"]),))
     with tab_income:
+        _pending_pdf_button(w["id"], w["full_name"], [
+            e for e in earnings
+            if e["request_status"] == "finalizada" and not e["payment_id"] and e["amount"]
+        ], "ficha")
         _income_cards(earnings, summary, payments)
     with tab_ratings:
         if not ratings:
@@ -895,6 +924,7 @@ def _payments_view():
         extra_count = len(items) - services
         with st.expander(f"{name} · {aseo.money(total)} ({services} aseos"
                          + (f" y {extra_count} adicionales" if extra_count else "") + ")"):
+            _pending_pdf_button(worker_id, name, items, "pagos")
             options = {i["key"]: i for i in items}
             chosen = st.multiselect(
                 "Servicios a pagar", list(options), default=list(options),

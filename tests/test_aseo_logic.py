@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import aseo  # noqa: E402
+import aseo_pdf  # noqa: E402
 
 TODAY = date(2026, 12, 27)
 
@@ -78,6 +79,31 @@ class MoneyTests(unittest.TestCase):
             "services_done": 2, "generated": 18000, "pending": 8000,
             "paid": 10000, "upcoming": 5000,
         })
+
+
+class PendingPdfTests(unittest.TestCase):
+    ITEMS = [
+        {"request_id": 2, "service_date": "2026-12-20", "condo_name": "Mar & Sol",
+         "department_name": "Depto 2", "amount": 20000},
+        {"request_id": 1, "service_date": "2026-12-10", "condo_name": "Mar & Sol",
+         "department_name": "Depto 1", "amount": 15000, "extra_kind": None},
+        {"request_id": 2, "service_date": "2026-12-20", "condo_name": "Mar & Sol",
+         "department_name": "Depto 2", "amount": 5000, "kind": "sabanas"},
+        {"request_id": 1, "service_date": "2026-12-10", "condo_name": "Mar & Sol",
+         "department_name": "Depto 1", "amount": 3000, "extra_kind": "ventanas"},
+    ]
+
+    def test_groups_by_service(self):
+        rows = aseo_pdf.pending_services(self.ITEMS)
+        self.assertEqual([r["request_id"] for r in rows], [1, 2])
+        self.assertEqual(rows[0]["amounts"], {"aseo": 15000, "ventanas": 3000})
+        self.assertEqual([r["total"] for r in rows], [18000, 25000])
+
+    def test_pdf_and_filename(self):
+        data = aseo_pdf.pending_statement_pdf("Ana <Pérez>", self.ITEMS, TODAY)
+        self.assertTrue(data.startswith(b"%PDF"))
+        self.assertEqual(aseo_pdf.pending_filename("Ana Pérez", TODAY),
+                         "liquidacion_aseo_ana_perez_2026-12-27.pdf")
 
 
 class StateTests(unittest.TestCase):
