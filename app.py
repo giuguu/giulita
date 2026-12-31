@@ -4916,6 +4916,16 @@ def page_resumen_mensual():
                 )
 
 
+def _edit_owner_liquidation(reservation_id):
+    """Callback de «Editar»: corre antes de dibujar la página, el único momento
+    en que se puede cambiar liq_view (su selector ya existe al pulsar)."""
+    st.session_state.liquidation_selected_reservation = reservation_id
+    st.session_state.liq_condo_filter = "Todos"
+    st.session_state.liq_department_filter = "Todos"
+    st.session_state.liq_select_reservation = reservation_id
+    st.session_state.liq_view = "Preparar liquidación"
+
+
 def page_historial_liquidaciones():
     st.markdown('<div class="section-title">Liquidaciones guardadas</div>', unsafe_allow_html=True)
     statements = list_owner_liquidations()
@@ -4989,13 +4999,10 @@ def page_historial_liquidaciones():
                             use_container_width=True
                         )
                 with action_edit:
-                    if st.button("Editar", key=f"liq_edit_card_{sid}", use_container_width=True):
-                        st.session_state.liquidation_selected_reservation = int(document["reservation_id"])
-                        st.session_state.liq_condo_filter = "Todos"
-                        st.session_state.liq_department_filter = "Todos"
-                        st.session_state.liq_select_reservation = int(document["reservation_id"])
-                        st.session_state.liq_view = "Preparar liquidación"
-                        st.rerun()
+                    st.button(
+                        "Editar", key=f"liq_edit_card_{sid}", use_container_width=True,
+                        on_click=_edit_owner_liquidation, args=(int(document["reservation_id"]),),
+                    )
 
 
 def page_preparar_liquidacion():
