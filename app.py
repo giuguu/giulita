@@ -37,6 +37,8 @@ from logic import (
     validate_bank_details,
 )
 import aseo_admin
+import cuenta
+import cuenta_admin
 
 LOGGER = logging.getLogger("arriendos")
 
@@ -747,6 +749,24 @@ def init_db():
 init_db()
 aseo_admin.asegurar_base(db_connection)
 
+
+def _asegurar_cuenta():
+    """Aplica la migración de pagos a propietarios y saldo si falta."""
+    try:
+        with db_connection() as conn:
+            cuenta.ensure_schema(conn)
+        return True
+    except Exception:
+        LOGGER.exception("No se pudo preparar la sección Mi cuenta")
+        return False
+
+
+CUENTA_LISTA = _asegurar_cuenta()
+CUENTA_AVISO = (
+    "No se pudo preparar el registro de pagos a propietarios. Recarga la página; si "
+    "continúa, ejecuta migrations/011_owner_payments_account.sql en Supabase."
+)
+
 # =========================================================
 # FUNCIONES
 # =========================================================
@@ -1347,7 +1367,7 @@ def get_checklist(reservation_id):
 def set_page(page, reservation_id=None):
     st.session_state.page = page
     if page in ("Inicio", "Reservas", "Calendario", "Departamentos",
-                "Propietarios", "Reportes", "Liquidaciones", "Aseos"):
+                "Propietarios", "Reportes", "Liquidaciones", "Aseos", "Mi cuenta"):
         # Los accesos directos desde Detalle no deben volver accidentalmente a Inicio.
         st.session_state.nav_choice = page
     if reservation_id is not None:
@@ -1526,6 +1546,7 @@ pages = [
     "Reportes",
     "Liquidaciones",
     "Aseos",
+    "Mi cuenta",
 ]
 
 NAV_ICONS = {
@@ -1537,6 +1558,7 @@ NAV_ICONS = {
     "Reportes": "bar_chart",
     "Liquidaciones": "receipt_long",
     "Aseos": "cleaning_services",
+    "Mi cuenta": "account_balance",
 }
 
 
@@ -4449,6 +4471,11 @@ def save_owner_liquidation(reservation, owner_name, commission_percent,
         if any(fresh[k] != reservation[k] for k in
                ("total", "check_in", "check_out", "department_id")):
             raise ValueError("La reserva cambió desde que abriste la liquidación. Recarga y revisa los montos.")
+        current = cur.execute(
+            "SELECT * FROM owner_liquidations WHERE reservation_id=? FOR UPDATE", (rid,)
+        ).fetchone()
+        if current and dict(current).get("owner_payment_id"):
+            raise ValueError("Esta liquidación ya fue pagada. Anula el pago para modificarla.")
         amounts = calculate_owner_liquidation(fresh["total"], commission_percent, expenses)
         cur.execute("""
             INSERT INTO owner_liquidations (
@@ -4726,22 +4753,6 @@ def list_owner_statements(owner_id=None):
         conn.close()
 
 
-def mark_owner_statement_paid(statement_id, reference=""):
-    conn = db()
-    try:
-        conn.execute("""
-            UPDATE owner_statements
-            SET status='Pagada', paid_at=NOW(), payment_reference=?
-            WHERE id=?
-        """, (reference.strip(), int(statement_id)))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
 def page_resumen_mensual():
     st.markdown('<div class="section-title">Resumen mensual por propietario</div>', unsafe_allow_html=True)
     st.caption(
@@ -4895,20 +4906,8 @@ def page_resumen_mensual():
             )
         with sc3:
             if statement["status"] != "Pagada":
-                if st.button(
-                    "Marcar pagada",
-                    key=f"stmt_paid_{statement['id']}",
-                    use_container_width=True,
-                ):
-                    try:
-                        mark_owner_statement_paid(
-                            statement["id"],
-                            f"Pago {today_cl():%d/%m/%Y}",
-                        )
-                    except Exception as exc:
-                        st.error(str(exc))
-                    else:
-                        st.rerun()
+                if CUENTA_LISTA:
+                    cuenta_admin.statement_payment(db_connection, statement["id"])
             else:
                 st.caption(
                     f"Pagada {statement['paid_at']:%d/%m/%Y}"
@@ -4950,6 +4949,14 @@ def page_historial_liquidaciones():
             "Buscar huésped o propietario", key="liq_history_search",
             placeholder="Escribe un nombre…"
         )
+
+    payments_by_id = {}
+    if CUENTA_LISTA:
+        cuenta_admin.previously_paid(db_connection)
+        with db_connection() as conn:
+            payments_by_id = {int(p["id"]): p for p in cuenta.liquidations(conn)}
+    else:
+        st.warning(CUENTA_AVISO)
 
     visible = filter_owner_liquidations(statements, condo, department, search)
     st.caption(f"Mostrando {len(visible)} de {len(statements)} liquidaciones, ordenadas por fecha de llegada.")
@@ -5003,6 +5010,8 @@ def page_historial_liquidaciones():
                         "Editar", key=f"liq_edit_card_{sid}", use_container_width=True,
                         on_click=_edit_owner_liquidation, args=(int(document["reservation_id"]),),
                     )
+                if sid in payments_by_id:
+                    cuenta_admin.liquidation_payment(db_connection, payments_by_id[sid])
 
 
 def page_preparar_liquidacion():
@@ -5190,9 +5199,13 @@ def page_preparar_liquidacion():
         )
         if amounts["owner_net"] < 0:
             st.warning("Los descuentos superan el ingreso del arriendo. Revisa los gastos antes de guardar.")
+        already_paid = bool(saved and saved.get("owner_payment_id"))
+        if already_paid:
+            st.info("Esta liquidación ya fue pagada al propietario. Para modificarla, primero "
+                    "anula el pago en Historial.")
         if st.button(
             "Guardar liquidación", type="primary", use_container_width=True,
-            key=f"{prefix}_save"
+            key=f"{prefix}_save", disabled=already_paid
         ):
             try:
                 save_owner_liquidation(r, owner_name, commission_percent, expenses, notes, usual_costs)
@@ -5275,6 +5288,12 @@ elif st.session_state.page == "Aseos":
     # Módulo de personal de aseo (aseo_admin.py). Usa la misma portada y
     # cifras del panel; no modifica ninguna otra sección.
     aseo_admin.render(db_connection, page_section_header, _metric_grid)
+
+elif st.session_state.page == "Mi cuenta":
+    if CUENTA_LISTA:
+        cuenta_admin.render(db_connection, page_section_header, _metric_grid)
+    else:
+        st.error(CUENTA_AVISO)
 
 else:
     st.session_state.page = "Inicio"
