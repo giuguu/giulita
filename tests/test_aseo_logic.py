@@ -122,7 +122,8 @@ class StateTests(unittest.TestCase):
         free = req()
         taken = req(pending_count=1)
         self.assertTrue(aseo.matches_admin_filter(free, "Disponibles", TODAY))
-        self.assertFalse(aseo.matches_admin_filter(taken, "Disponibles", TODAY))
+        self.assertTrue(aseo.matches_admin_filter(taken, "Disponibles", TODAY))
+        self.assertFalse(aseo.matches_admin_filter(req(approved_count=1), "Disponibles", TODAY))
         self.assertTrue(aseo.matches_admin_filter(taken, "Tomadas", TODAY))
         self.assertTrue(aseo.matches_admin_filter(taken, "Pendientes de aprobación", TODAY))
         self.assertTrue(aseo.matches_admin_filter(req(rejected_count=1), "Rechazadas", TODAY))
@@ -154,11 +155,26 @@ class OrderTests(unittest.TestCase):
         self.assertEqual([r["service_date"].day for r in aseo.chronological(rows, TODAY)],
                          [27, 29, 30, 25, 20])
 
-    def test_fifo_first_check_in_first_then_recent_past(self):
-        rows = [{"id": i, "check_in": ci, "service_date": date(2026, 12, d)}
-                for i, (ci, d) in enumerate([("2026-12-26", 30), (None, 20), ("2026-12-20", 31),
-                                             ("2026-12-27", 28), ("2026-12-22", 25)])]
-        self.assertEqual([r["id"] for r in aseo.fifo(rows, TODAY)], [2, 0, 3, 4, 1])
+
+class CleaningDatesTests(unittest.TestCase):
+    def test_leaves_and_next_arrival(self):
+        self.assertEqual(aseo.cleaning_dates({
+            "service_date": date(2027, 1, 17), "check_out_time": "12:00",
+            "next_check_in": "2027-01-30", "next_check_in_time": "16:00",
+        }), {"leaves": "domingo 17 de enero, 12:00",
+             "arrives": "sábado 30 de enero, 16:00", "same_day": False})
+
+    def test_same_day_and_default_times(self):
+        self.assertEqual(aseo.cleaning_dates({
+            "service_date": date(2027, 1, 30), "check_out_time": None,
+            "next_check_in": "2027-01-30", "next_check_in_time": "",
+        }), {"leaves": "sábado 30 de enero, 11:00",
+             "arrives": "sábado 30 de enero, 15:00", "same_day": True})
+
+    def test_without_next_reservation(self):
+        dates = aseo.cleaning_dates({"service_date": date(2027, 2, 9)})
+        self.assertEqual((dates["arrives"], dates["same_day"]), ("sin reserva próxima", False))
+
 
 if __name__ == "__main__":
     unittest.main()

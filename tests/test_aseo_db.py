@@ -238,21 +238,34 @@ class AseoIntegrationTests(unittest.TestCase):
         ), 32000)
 
     # ----------------------------------------------------- 2, 3, 4, 6
-    def test_04_take_hides_from_others_and_approve(self):
+    def test_04_request_stays_available_until_approved(self):
         rid = self.reserve(start=8)
         req = self.request_for(rid)
         ids = lambda w: {r["id"] for r in aseo.available_requests(self.conn, w)}
         self.assertIn(req["id"], ids(self.w1))
         self.assertIn(req["id"], ids(self.w2))
         aid = aseo.take_request(self.conn, req["id"], self.w1)
-        self.assertNotIn(req["id"], ids(self.w2))  # último cupo ocupado
-        self.assertNotIn(req["id"], ids(self.w1))
+        # Sigue disponible para todas hasta que se aprueba a alguien.
+        applied = lambda w: {r["id"]: r["applied"]
+                             for r in aseo.available_requests(self.conn, w)}[req["id"]]
+        self.assertFalse(applied(self.w2))
+        self.assertTrue(applied(self.w1))
         mine = [r for r in aseo.my_assignments(self.conn, self.w1) if r["assignment_id"] == aid]
         self.assertEqual(mine[0]["assignment_status"], "pendiente")
         self.assertIsNotNone(mine[0]["taken_at"])
         with self.assertRaises(aseo.AseoError):
-            aseo.take_request(self.conn, req["id"], self.w2)
+            aseo.take_request(self.conn, req["id"], self.w1)  # no postula dos veces
+        other = aseo.take_request(self.conn, req["id"], self.w2)
         aseo.approve_assignment(self.conn, aid, "Confirmada")
+        for w in (self.w1, self.w2, self.w3):
+            self.assertNotIn(req["id"], ids(w))
+        closed = aseo.get_my_assignment(self.conn, other, self.w2)
+        self.assertEqual((closed["assignment_status"], closed["cancel_reason"]),
+                         ("cancelada", aseo.ASSIGNED_TO_OTHER))
+        with self.assertRaises(aseo.AseoError):
+            aseo.approve_assignment(self.conn, other)
+        with self.assertRaises(aseo.AseoError):
+            aseo.take_request(self.conn, req["id"], self.w3)
         self.assertEqual(self.scalar(
             "SELECT status FROM cleaning_assignments WHERE id=%s", (aid,)
         ), "aprobada")
@@ -260,25 +273,32 @@ class AseoIntegrationTests(unittest.TestCase):
         detail = aseo.get_my_assignment(self.conn, aid, self.w1)
         self.assertEqual(detail["access_instructions"], "Llaves en conserjería")
         self.assertIsNone(aseo.get_my_assignment(self.conn, aid, self.w2))
+        # Si se anula la asignación, quien no fue elegida puede volver a postular.
+        aseo.cancel_assignment(self.conn, aid, "No puede ir")
+        self.assertIn(req["id"], ids(self.w2))
+        self.assertNotIn(req["id"], ids(self.w1))
+        aseo.take_request(self.conn, req["id"], self.w2)
 
     # ----------------------------------------------------- 5
-    def test_05_concurrent_take_single_slot(self):
+    def test_05_concurrent_approvals_single_slot(self):
         rid = self.reserve(start=11)
         req_id = self.request_for(rid)["id"]
+        applications = [aseo.take_request(self.conn, req_id, w)
+                        for w in (self.w1, self.w2, self.w3)]
         barrier = threading.Barrier(3)
         results = []
 
-        def worker(wid):
+        def approve(aid):
             conn = Conn(self.dsn)
             try:
                 barrier.wait()
-                results.append(("ok", aseo.take_request(conn, req_id, wid)))
+                results.append(("ok", aseo.approve_assignment(conn, aid)))
             except aseo.AseoError as exc:
                 results.append(("error", str(exc)))
             finally:
                 conn.close()
 
-        threads = [threading.Thread(target=worker, args=(w,)) for w in (self.w1, self.w2, self.w3)]
+        threads = [threading.Thread(target=approve, args=(a,)) for a in applications]
         for t in threads:
             t.start()
         for t in threads:
@@ -292,11 +312,11 @@ class AseoIntegrationTests(unittest.TestCase):
     def test_06_db_blocks_more_workers_than_slots(self):
         rid = self.reserve(start=14)
         req_id = self.request_for(rid)["id"]
-        aseo.take_request(self.conn, req_id, self.w1)
+        aseo.approve_assignment(self.conn, aseo.take_request(self.conn, req_id, self.w1))
         with self.assertRaises(psycopg2.errors.UniqueViolation):
             self.conn.execute("""
-                INSERT INTO cleaning_assignments (request_id, worker_id, slot_number)
-                VALUES (%s, %s, 1)
+                INSERT INTO cleaning_assignments (request_id, worker_id, slot_number, status)
+                VALUES (%s, %s, 1, 'aprobada')
             """, (req_id, self.w2))
         self.conn.rollback()
         with self.assertRaises(psycopg2.errors.CheckViolation):
@@ -317,19 +337,17 @@ class AseoIntegrationTests(unittest.TestCase):
         self.assertEqual(self.scalar(
             "SELECT status FROM cleaning_assignments WHERE id=%s", (a1,)), "aprobada")
         a2 = aseo.take_request(self.conn, req_id, self.w2)
-        self.assertEqual(self.scalar(
-            "SELECT slot_number FROM cleaning_assignments WHERE id=%s", (a2,)), 2)
-        with self.assertRaises(aseo.AseoError):
-            aseo.set_request_slots(self.conn, req_id, 1)  # cupo 2 ocupado
         aseo.reject_assignment(self.conn, a2, "Otra fecha")
-        a3 = aseo.take_request(self.conn, req_id, self.w3)  # cupo liberado
-        self.assertEqual(self.scalar(
-            "SELECT slot_number FROM cleaning_assignments WHERE id=%s", (a3,)), 2)
+        a3 = aseo.take_request(self.conn, req_id, self.w3)
         with self.assertRaises(aseo.AseoError):  # rechazada no puede volver a tomar
             aseo.take_request(self.conn, req_id, self.w2)
         self.assertEqual(self.scalar(
             "SELECT status FROM cleaning_assignments WHERE id=%s", (a2,)), "rechazada")
         aseo.approve_assignment(self.conn, a3)
+        self.assertEqual(self.scalar(
+            "SELECT slot_number FROM cleaning_assignments WHERE id=%s", (a3,)), 2)
+        with self.assertRaises(aseo.AseoError):
+            aseo.set_request_slots(self.conn, req_id, 1)  # cupo 2 ocupado
         self.assertEqual(self.scalar(
             "SELECT COUNT(*) FROM cleaning_requests WHERE origin_reservation_id=%s", (rid,)), 1)
         partners = {r["assignment_id"]: r["partners"] for r in aseo.my_assignments(self.conn, self.w1)}
@@ -556,20 +574,20 @@ class AseoIntegrationTests(unittest.TestCase):
         aseo.restore_request(self.conn, req["id"], self.w3)
         self.assertIn(req["id"], ids(self.w3))
 
-    def test_17_lists_first_in_first_out(self):
+    def test_17_lists_by_cleaning_date(self):
         for start in (60, 50, 55):
             self.reserve(start=start)
-        board = [str(r["check_in"])[:10] for r in aseo.available_requests(self.conn, self.w2)]
+        board = [r["service_date"] for r in aseo.available_requests(self.conn, self.w2)]
         self.assertEqual(board, sorted(board))
         rows = aseo.list_requests(self.conn)
         n = sum(r["service_date"] >= TODAY for r in rows)
         self.assertTrue(all(r["service_date"] >= TODAY for r in rows[:n]))
-        ins = [str(r["check_in"])[:10] for r in rows[:n] if r.get("check_in")]
-        self.assertEqual(ins, sorted(ins))
+        upcoming = [r["service_date"] for r in rows[:n]]
+        self.assertEqual(upcoming, sorted(upcoming))
         past = [r["service_date"] for r in rows[n:]]
         self.assertEqual(past, sorted(past, reverse=True))
-        shown = aseo.fifo(list(reversed(rows)), TODAY)
-        self.assertEqual([r["id"] for r in shown][:n], [r["id"] for r in rows][:n])
+        shown = aseo.chronological(list(reversed(rows)), TODAY)
+        self.assertEqual([r["service_date"] for r in shown], [r["service_date"] for r in rows])
 
     # ----------------------------------------------------- valor del aseo por departamento
     def test_18_prices_panel_rules_every_open_request(self):
@@ -816,6 +834,31 @@ class AseoIntegrationTests(unittest.TestCase):
         sql = (ROOT / "migrations" / "008_data_protection.sql").read_text(encoding="utf-8")
         self.conn.execute(sql.replace("BEGIN;", "").replace("COMMIT;", ""))
         self.conn.commit()
+
+    # ----------------------------------------------------- fechas que ven las trabajadoras
+    def test_24_taking_one_cleaning_keeps_the_dates_of_the_next(self):
+        first = self.request_for(self.reserve(dept=self.dept_b, start=211, nights=6))
+        cancelled = self.reserve(dept=self.dept_b, start=220)
+        self.app["cancel_reservation"](cancelled, "Prueba")
+        second = self.request_for(self.reserve(dept=self.dept_b, start=230, nights=10))
+        arrival = (TODAY + timedelta(days=230)).isoformat()
+
+        def board(worker):
+            return {r["id"]: r for r in aseo.available_requests(self.conn, worker)}
+
+        before = board(self.w2)
+        self.assertEqual(before[first["id"]]["next_check_in"], arrival)
+        self.assertEqual(before[first["id"]]["next_check_in_time"], "15:00")
+        aid = aseo.take_request(self.conn, first["id"], self.w3)
+        self.assertIn(first["id"], board(self.w2))
+        aseo.approve_assignment(self.conn, aid)
+        after = board(self.w2)
+        self.assertNotIn(first["id"], after)
+        self.assertEqual(aseo.cleaning_dates(after[second["id"]]),
+                         aseo.cleaning_dates(before[second["id"]]))
+        mine = aseo.get_my_assignment(self.conn, aid, self.w3)
+        self.assertEqual(aseo.cleaning_dates(mine), aseo.cleaning_dates(before[first["id"]]))
+        self.assertEqual(aseo.get_request(self.conn, first["id"])["next_check_in"], arrival)
 
 
 if __name__ == "__main__":

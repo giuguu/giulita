@@ -177,7 +177,7 @@ def _requests_view():
     with c3:
         only_upcoming = st.toggle("Desde hoy", value=True, key="aseo_upcoming")
     base = upcoming if only_upcoming and choice not in ("Vencidas sin asignar", "Finalizadas") else rows
-    base = aseo.fifo(base, today)
+    base = aseo.chronological(base, today)
     needle = search.strip().casefold()
     shown = [
         r for r in base
@@ -187,7 +187,7 @@ def _requests_view():
         ).casefold())
     ]
     st.caption(f"{len(shown)} solicitudes. Cada reserva genera una sola solicitud de aseo; "
-               "se muestra la fecha de ingreso del huésped.")
+               "se hace entre la salida del huésped y la entrada del siguiente.")
     if not shown:
         if not rows:
             st.warning("No hay ninguna solicitud de aseo en la base de datos. Las solicitudes "
@@ -199,7 +199,9 @@ def _requests_view():
                     "apaga «Desde hoy».")
     for r in shown[:150]:
         label, css = aseo.request_state(r, today)
-        active = int(r["pending_count"]) + int(r["approved_count"])
+        dates = aseo.cleaning_dates(r)
+        same_day = (' <span class="status-pill danger">Mismo día</span>'
+                    if dates["same_day"] else "")
         col1, col2 = st.columns([5, 1], vertical_alignment="center")
         with col1:
             st.markdown(
@@ -210,9 +212,12 @@ def _requests_view():
                         <span class="status-pill {css}">{esc(label)}</span>
                     </div>
                     <div class="row-meta">
-                        Ingreso: {esc(aseo.fecha_larga(str(r['check_in'])[:10] if r.get('check_in') else r['service_date']))} ·
+                        Sale gente: <b>{esc(dates['leaves'])}</b> ·
+                        Entra gente: <b>{esc(dates['arrives'])}</b>{same_day}
+                    </div>
+                    <div class="row-meta">
                         Precio <b>{esc(aseo.money(r['price']))}</b> ·
-                        Cupos <b>{active}/{int(r['slots'])}</b>
+                        Cupos <b>{int(r['approved_count'])}/{int(r['slots'])}</b>
                     </div>
                     <div class="row-meta">{esc(r['active_workers'] or 'Sin trabajadoras')}
                         {f" · {int(r['pending_count'])} por aprobar" if int(r['pending_count']) else ""}</div>
@@ -261,7 +266,7 @@ def _request_detail(request_id):
              + (" (fijada a mano)" if req["service_date_manual"] else " (salida del huésped)")),
             ("Precio del servicio", aseo.money(req["price"])),
             ("Origen del precio", aseo.PRICE_SOURCE_LABELS.get(req["price_source"])),
-            ("Cupos", f"{int(req['pending_count']) + int(req['approved_count'])} ocupados de {req['slots']}"),
+            ("Cupos", f"{int(req['approved_count'])} ocupados de {req['slots']}"),
             ("Distribuido a trabajadoras", aseo.money(req["distributed"])),
         ])
     with c2:
@@ -271,11 +276,12 @@ def _request_detail(request_id):
             if req.get("guest") is not None else
             f"N.º {req['origin_reservation_id']} (eliminada)"
         )
+        dates = aseo.cleaning_dates(req)
         _box([
             ("Reserva asociada", reservation),
             ("Estado de la reserva", req.get("reservation_status")),
-            ("Salida del huésped", req.get("check_out_time")),
-            ("Próximo ingreso", aseo.fecha_larga(req["next_check_in"]) if req.get("next_check_in") else "Sin reserva próxima"),
+            ("Sale gente", dates["leaves"]),
+            ("Entra gente", dates["arrives"] + (" (mismo día)" if dates["same_day"] else "")),
             ("Dirección", req.get("address")),
         ])
     if req.get("guest") is not None:
@@ -303,20 +309,23 @@ def _open_reservation(reservation_id):
 
 def _slots_section(req, assignments):
     _section("Cupos y postulaciones")
-    active = {a["slot_number"]: a for a in assignments if a["status"] in aseo.ACTIVE_ASSIGNMENT}
+    active = {a["slot_number"]: a for a in assignments if a["status"] == "aprobada"}
     is_open = req["status"] in aseo.OPEN_REQUEST
-    for slot in range(1, int(req["slots"]) + 1):
-        a = active.get(slot)
-        with st.container(border=True, key=f"card_slot_{req['id']}_{slot}"):
+    # Primero los cupos; después cada postulación que espera aprobación.
+    cards = [(f"Cupo {slot}", active.get(slot), slot) for slot in range(1, int(req["slots"]) + 1)]
+    cards += [("Postulación", a, f"post_{a['id']}") for a in assignments
+              if a["status"] == "pendiente"]
+    for title, a, key in cards:
+        with st.container(border=True, key=f"card_slot_{req['id']}_{key}"):
             if not a:
-                st.markdown(f"**Cupo {slot}** · <span class='status-pill'>Libre</span>",
+                st.markdown(f"**{title}** · <span class='status-pill'>Libre</span>",
                             unsafe_allow_html=True)
                 st.caption("Visible para las trabajadoras en Aseos disponibles."
                            if is_open else "La solicitud no está abierta.")
                 continue
             pill = "ok" if a["status"] == "aprobada" else "warn"
             st.markdown(
-                f"**Cupo {slot}** · {esc(a['full_name'])} (@{esc(a['username'])}) "
+                f"**{title}** · {esc(a['full_name'])} (@{esc(a['username'])}) "
                 f"<span class='status-pill {pill}'>{esc(aseo.ASSIGNMENT_STATUS_LABELS[a['status']])}</span>",
                 unsafe_allow_html=True,
             )
@@ -339,7 +348,7 @@ def _slots_section(req, assignments):
                 with b2:
                     if st.button("Rechazar", key=f"aseo_no_{a['id']}", icon=":material/close:",
                                  width="stretch"):
-                        _run(aseo.reject_assignment, "Postulación rechazada; el cupo quedó libre.",
+                        _run(aseo.reject_assignment, "Postulación rechazada.",
                              a["id"], note)
             elif a["status"] == "aprobada" and not a["finished_at"] and is_open:
                 with st.popover("Cancelar asignación"):
@@ -364,7 +373,8 @@ def _applications_history(assignments):
         for a in assignments:
             detail = a["decision_note"] or a["cancel_reason"]
             st.markdown(
-                f"- **{esc(a['full_name'])}** · cupo {a['slot_number']} · "
+                f"- **{esc(a['full_name'])}** · "
+                + (f"cupo {a['slot_number']} · " if a["status"] == "aprobada" else "") +
                 f"{esc(aseo.ASSIGNMENT_STATUS_LABELS[a['status']])} · tomado el "
                 f"{aseo.fecha_hora(a['taken_at'])}"
                 + (f" · revisado el {aseo.fecha_hora(a['decided_at'])}" if a["decided_at"] else "")

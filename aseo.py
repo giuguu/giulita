@@ -38,6 +38,9 @@ import psycopg2
 CL_TODAY = "(NOW() AT TIME ZONE 'America/Santiago')::date"
 
 ACTIVE_ASSIGNMENT = ("pendiente", "aprobada")
+# Motivo con que se cierran las demás postulaciones al completarse los cupos.
+# Quien quedó fuera así puede volver a postular si el aseo se libera.
+ASSIGNED_TO_OTHER = "Se asignó a otra compañera"
 OPEN_REQUEST = ("abierta", "en_proceso")
 
 PBKDF2_ITERATIONS = 390_000
@@ -244,8 +247,7 @@ def request_state(req, today) -> tuple[str, str]:
         return "Finalizada", "ok"
     if status == "en_proceso":
         return "En proceso", "warn"
-    active = int(req.get("pending_count") or 0) + int(req.get("approved_count") or 0)
-    free = int(req["slots"]) - active
+    free = int(req["slots"]) - int(req.get("approved_count") or 0)
     if int(req.get("pending_count") or 0):
         return "Pendiente de aprobación", "warn"
     if free <= 0:
@@ -261,7 +263,7 @@ def matches_admin_filter(req, choice, today) -> bool:
     status = req["status"]
     pending = int(req.get("pending_count") or 0)
     approved = int(req.get("approved_count") or 0)
-    free = int(req["slots"]) - pending - approved
+    free = int(req["slots"]) - approved  # una postulación pendiente no ocupa cupo
     date_ok = _as_date(req["service_date"]) >= today
     if choice == "Todas":
         return True
@@ -292,20 +294,6 @@ def chronological(rows, today, key="service_date"):
     def orden(row):
         fecha = _as_date(row[key])
         return (0, fecha.toordinal()) if fecha >= today else (1, -fecha.toordinal())
-    return sorted(rows, key=orden)
-
-
-def fifo(rows, today, key="service_date"):
-    """Primero en entrar, primero en salir: lo de hoy en adelante va según la
-    fecha de ingreso del huésped (quien ingresa primero, primero); lo pasado
-    queda al final, del más reciente al más antiguo."""
-    def orden(row):
-        fecha = _as_date(row[key])
-        if fecha >= today:
-            ingreso = row.get("check_in")
-            ingreso = _as_date(str(ingreso)[:10]) if ingreso else fecha
-            return (0, ingreso.toordinal(), fecha.toordinal(), int(row.get("id") or 0))
-        return (1, -fecha.toordinal(), 0, 0)
     return sorted(rows, key=orden)
 
 
@@ -388,6 +376,21 @@ def fecha_corta(value) -> str:
     """'sáb 3 ene'."""
     d = _as_date(value)
     return f"{_DIAS[d.weekday()][:3]} {d.day} {_MESES[d.month - 1][:3]}"
+
+
+def cleaning_dates(row) -> dict:
+    """Entre qué fechas se hace un aseo: cuándo sale el huésped (día del aseo)
+    y cuándo entra el siguiente huésped del departamento."""
+    def text(day, time, default):
+        return f"{fecha_larga(day).rsplit(' de ', 1)[0]}, {(time or '').strip() or default}"
+    leaves = _as_date(row["service_date"])
+    arrives = _as_date(row["next_check_in"]) if row.get("next_check_in") else None
+    return {
+        "leaves": text(leaves, row.get("check_out_time"), "11:00"),
+        "arrives": (text(arrives, row.get("next_check_in_time"), "15:00")
+                    if arrives else "sin reserva próxima"),
+        "same_day": arrives == leaves,
+    }
 
 
 def fecha_hora(value) -> str:
@@ -900,6 +903,20 @@ def sync_requests(conn, since=None):
     return int(row["n"]) if row else 0
 
 
+# Próxima reserva vigente del departamento desde el día del aseo.
+_NEXT_CHECK_IN = """
+    (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
+      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
+        AND left(r2.check_in, 10)::date >= cr.service_date
+        AND r2.id <> cr.origin_reservation_id) AS next_check_in,
+    (SELECT r2.check_in_time FROM reservations r2
+      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
+        AND left(r2.check_in, 10)::date >= cr.service_date
+        AND r2.id <> cr.origin_reservation_id
+      ORDER BY left(r2.check_in, 10), r2.id LIMIT 1) AS next_check_in_time
+"""
+
+
 _REQUEST_COUNTS = """
     (SELECT COUNT(*) FROM cleaning_assignments a
       WHERE a.request_id=cr.id AND a.status='pendiente') AS pending_count,
@@ -912,11 +929,7 @@ _REQUEST_COUNTS = """
     (SELECT COALESCE(SUM(e.amount), 0) FROM cleaning_earnings e
        JOIN cleaning_assignments a ON a.id=e.assignment_id
       WHERE a.request_id=cr.id) AS distributed,
-    (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
-      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
-        AND left(r2.check_in, 10)::date >= cr.service_date
-        AND r2.id <> cr.origin_reservation_id) AS next_check_in
-"""
+""" + _NEXT_CHECK_IN
 
 
 def list_requests(conn):
@@ -924,7 +937,7 @@ def list_requests(conn):
     return _rows(conn.execute(f"""
         SELECT cr.*, r.guest, r.check_in, r.check_out, r.check_out_time,
                r.guests, r.status AS reservation_status,
-               (SELECT string_agg(w.full_name, ', ' ORDER BY a.slot_number)
+               (SELECT string_agg(w.full_name, ', ' ORDER BY a.status, a.slot_number, a.id)
                   FROM cleaning_assignments a
                   JOIN cleaning_workers w ON w.id=a.worker_id
                  WHERE a.request_id=cr.id AND a.status IN ('pendiente', 'aprobada')
@@ -933,8 +946,6 @@ def list_requests(conn):
         FROM cleaning_requests cr
         LEFT JOIN reservations r ON r.id=cr.reservation_id
         ORDER BY (cr.service_date < {CL_TODAY}),
-                 CASE WHEN cr.service_date >= {CL_TODAY}
-                      THEN COALESCE(left(r.check_in, 10)::date, cr.service_date) END,
                  CASE WHEN cr.service_date >= {CL_TODAY} THEN cr.service_date END,
                  cr.service_date DESC, cr.id
     """))
@@ -1082,18 +1093,19 @@ def set_request_slots(conn, request_id, slots):
         busy = _row(conn.execute(
             """
             SELECT COUNT(*) AS n FROM cleaning_assignments
-            WHERE request_id=%s AND status IN ('pendiente', 'aprobada') AND slot_number > %s
+            WHERE request_id=%s AND status='aprobada' AND slot_number > %s
             """,
             (req["id"], slots),
         ))["n"]
         if busy:
             raise AseoError(
-                "El segundo cupo está ocupado. Rechaza o cancela primero a esa trabajadora."
+                "El segundo cupo está ocupado. Cancela primero a esa trabajadora."
             )
         conn.execute("UPDATE cleaning_requests SET slots=%s WHERE id=%s", (slots, req["id"]))
         _audit(conn, "cleaning_request", req["id"],
                "segundo_cupo_habilitado" if slots == 2 else "segundo_cupo_retirado",
                {"cupos": slots}, "admin")
+        _close_if_full(conn, req["id"])
 
 
 def cancel_request(conn, request_id, reason):
@@ -1158,7 +1170,37 @@ def _lock_assignment(conn, assignment_id):
     return a, req
 
 
+def _approved_slots(conn, request_id):
+    return {r["slot_number"] for r in _rows(conn.execute(
+        "SELECT slot_number FROM cleaning_assignments WHERE request_id=%s AND status='aprobada'",
+        (int(request_id),),
+    ))}
+
+
+def _close_if_full(conn, request_id):
+    """Con todos los cupos asignados, cierra las postulaciones que quedaron."""
+    slots = _row(conn.execute(
+        "SELECT slots FROM cleaning_requests WHERE id=%s", (int(request_id),)
+    ))["slots"]
+    if len(_approved_slots(conn, request_id)) < int(slots):
+        return
+    closed = _rows(conn.execute(
+        """
+        UPDATE cleaning_assignments
+        SET status='cancelada', cancelled_at=NOW(), cancel_reason=%s
+        WHERE request_id=%s AND status='pendiente'
+        RETURNING id, worker_id
+        """,
+        (ASSIGNED_TO_OTHER, int(request_id)),
+    ))
+    for item in closed:
+        _audit(conn, "cleaning_request", int(request_id), "postulacion_cancelada",
+               {"asignacion": item["id"], "trabajadora": item["worker_id"],
+                "motivo": ASSIGNED_TO_OTHER}, "sistema")
+
+
 def approve_assignment(conn, assignment_id, note=""):
+    """Asigna el aseo: recién aquí se ocupa el cupo y deja de estar disponible."""
     with _transaction(conn):
         a, req = _lock_assignment(conn, assignment_id)
         if a["status"] != "pendiente":
@@ -1170,17 +1212,22 @@ def approve_assignment(conn, assignment_id, note=""):
         ))
         if not worker or not worker["active"]:
             raise AseoError("La cuenta de la trabajadora está desactivada.")
+        used = _approved_slots(conn, req["id"])
+        free = [s for s in range(1, int(req["slots"]) + 1) if s not in used]
+        if not free:
+            raise AseoError("Este aseo ya no tiene cupos disponibles.")
         conn.execute(
             """
             UPDATE cleaning_assignments
-            SET status='aprobada', decided_at=NOW(), decision_note=%s
+            SET status='aprobada', slot_number=%s, decided_at=NOW(), decision_note=%s
             WHERE id=%s
             """,
-            (str(note or "").strip(), a["id"]),
+            (free[0], str(note or "").strip(), a["id"]),
         )
         _audit(conn, "cleaning_request", req["id"], "postulacion_aprobada",
                {"asignacion": a["id"], "trabajadora": a["worker_id"],
-                "cupo": a["slot_number"], "nota": str(note or "").strip()}, "admin")
+                "cupo": free[0], "nota": str(note or "").strip()}, "admin")
+        _close_if_full(conn, req["id"])
 
 
 def reject_assignment(conn, assignment_id, note=""):
@@ -1330,8 +1377,11 @@ def ensure_dismissals(conn):
 
 
 def available_requests(conn, worker_id, dismissed=False):
-    """Aseos con cupo libre que la trabajadora puede tomar, en orden de
-    llegada: primero los de los huéspedes que ingresan antes. Con ``dismissed`` devuelve solo los que ella descartó (✗).
+    """Aseos con cupo sin asignar, por fecha de salida del huésped. Con
+    ``dismissed`` devuelve solo los que la trabajadora descartó (✗).
+
+    Un aseo sigue aquí hasta que la administración aprueba a alguien;
+    ``applied`` indica que ella ya postuló y espera respuesta.
 
     No incluye dirección ni instrucciones de acceso: se muestran solo tras la
     aprobación.
@@ -1344,32 +1394,33 @@ def available_requests(conn, worker_id, dismissed=False):
                r.check_in, r.check_in_time, r.check_out_time, r.guests,
                cr.slots - (
                    SELECT COUNT(*) FROM cleaning_assignments a
-                   WHERE a.request_id=cr.id AND a.status IN ('pendiente', 'aprobada')
+                   WHERE a.request_id=cr.id AND a.status='aprobada'
                ) AS free_slots,
-               (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
-                 WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
-                   AND left(r2.check_in, 10)::date >= cr.service_date
-                   AND r2.id <> cr.origin_reservation_id) AS next_check_in
+               EXISTS (
+                   SELECT 1 FROM cleaning_assignments a
+                   WHERE a.request_id=cr.id AND a.worker_id=%s AND a.status='pendiente'
+               ) AS applied,
+               {_NEXT_CHECK_IN}
         FROM cleaning_requests cr
         LEFT JOIN reservations r ON r.id=cr.reservation_id
         WHERE cr.status IN ('abierta', 'en_proceso')
           AND cr.service_date >= {CL_TODAY}
           AND cr.slots > (
               SELECT COUNT(*) FROM cleaning_assignments a
-              WHERE a.request_id=cr.id AND a.status IN ('pendiente', 'aprobada')
+              WHERE a.request_id=cr.id AND a.status='aprobada'
           )
           AND NOT EXISTS (
               SELECT 1 FROM cleaning_assignments a
               WHERE a.request_id=cr.id AND a.worker_id=%s
-                AND a.status IN ('pendiente', 'aprobada', 'rechazada', 'cancelada')
+                AND a.status IN ('aprobada', 'rechazada', 'cancelada')
+                AND a.cancel_reason <> %s
           )
           AND {dismissed_filter} (
               SELECT 1 FROM cleaning_dismissals d
               WHERE d.request_id=cr.id AND d.worker_id=%s
           )
-        ORDER BY COALESCE(left(r.check_in, 10)::date, cr.service_date),
-                 cr.service_date, cr.id
-    """, (int(worker_id), int(worker_id))))
+        ORDER BY cr.service_date, cr.id
+    """, (int(worker_id), int(worker_id), ASSIGNED_TO_OTHER, int(worker_id))))
 
 
 def dismiss_request(conn, request_id, worker_id):
@@ -1394,12 +1445,13 @@ def restore_request(conn, request_id, worker_id):
 
 
 def take_request(conn, request_id, worker_id):
-    """Toma atómica de un cupo.
+    """Postula a un aseo; queda pendiente de la aprobación.
 
-    La fila de la solicitud se bloquea (FOR UPDATE) para que dos tomas
-    simultáneas se ejecuten una tras otra; los índices únicos parciales y el
-    trigger de cupos son la última barrera en la base.
+    No ocupa el cupo: el aseo sigue disponible para las demás hasta que la
+    administración aprueba a alguien. La fila de la solicitud se bloquea
+    (FOR UPDATE) para no cruzarse con una aprobación simultánea.
     """
+    ensure_prices_keys(conn)
     ensure_dismissals(conn)
     with _transaction(conn):
         worker = _row(conn.execute(
@@ -1418,40 +1470,31 @@ def take_request(conn, request_id, worker_id):
         if not req or req["status"] not in OPEN_REQUEST or not req["on_time"]:
             raise AseoError("Este aseo ya no está disponible.")
         previous = _rows(conn.execute(
-            "SELECT status FROM cleaning_assignments WHERE request_id=%s AND worker_id=%s",
-            (req["id"], int(worker_id)),
+            "SELECT status FROM cleaning_assignments "
+            "WHERE request_id=%s AND worker_id=%s AND cancel_reason <> %s",
+            (req["id"], int(worker_id), ASSIGNED_TO_OTHER),
         ))
         states = {p["status"] for p in previous}
         if states & set(ACTIVE_ASSIGNMENT):
             raise AseoError("Ya tomaste este aseo. Revísalo en Mis aseos.")
         if states & {"rechazada", "cancelada"}:
             raise AseoError("La administración ya resolvió tu participación en este aseo.")
-        used = {
-            r["slot_number"] for r in _rows(conn.execute(
-                """
-                SELECT slot_number FROM cleaning_assignments
-                WHERE request_id=%s AND status IN ('pendiente', 'aprobada')
-                """,
-                (req["id"],),
-            ))
-        }
-        free = [s for s in range(1, int(req["slots"]) + 1) if s not in used]
-        if not free:
+        if len(_approved_slots(conn, req["id"])) >= int(req["slots"]):
             raise AseoError("Este aseo ya no tiene cupos disponibles.")
         assignment_id = _row(conn.execute(
             """
             INSERT INTO cleaning_assignments (request_id, worker_id, slot_number)
-            VALUES (%s, %s, %s) RETURNING id, taken_at
-            """,
-            (req["id"], int(worker_id), free[0]),
+            VALUES (%s, %s, 1) RETURNING id, taken_at
+            """,  # el cupo definitivo se asigna al aprobar
+            (req["id"], int(worker_id)),
         ))["id"]
         conn.execute(
             "DELETE FROM cleaning_dismissals WHERE worker_id=%s AND request_id=%s",
             (int(worker_id), req["id"]),
         )
         _audit(conn, "cleaning_request", req["id"], "tomada",
-               {"asignacion": assignment_id, "trabajadora": int(worker_id),
-                "cupo": free[0]}, worker_actor(worker_id))
+               {"asignacion": assignment_id, "trabajadora": int(worker_id)},
+               worker_actor(worker_id))
     return assignment_id
 
 
@@ -1489,7 +1532,8 @@ _MY_ASSIGNMENTS = """
            rt.score,
            (g.assignment_id IS NOT NULL) AS has_general,
            (wn.assignment_id IS NOT NULL) AS has_windows,
-           (l.assignment_id IS NOT NULL) AS has_laundry
+           (l.assignment_id IS NOT NULL) AS has_laundry,
+""" + _NEXT_CHECK_IN + """
     FROM cleaning_assignments a
     JOIN cleaning_requests cr ON cr.id=a.request_id
     LEFT JOIN reservations r ON r.id=cr.reservation_id
@@ -2242,6 +2286,7 @@ PROTECTION_SCHEMA = Path(__file__).resolve().parent / "migrations" / "008_data_p
 FREE_CANCELLED_SCHEMA = (Path(__file__).resolve().parent / "migrations"
                          / "009_cancelled_reservations_free_dates.sql")
 EXTRAS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "010_cleaning_extras.sql"
+APPLICATIONS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "012_applications_keep_request_available.sql"
 
 # Cobros adicionales de un aseo finalizado (migración 010).
 EXTRA_KINDS = {"sabanas": "Sábanas", "ventanas": "Ventanas"}
@@ -2263,8 +2308,9 @@ def ensure_prices_keys(conn):
     """Crea las tablas de valor por departamento y de llaves si faltan
     (migración 006), deja el panel «Precios» como única fuente del precio
     (migración 007) activa la protección contra borrados (migración 008), hace que las
-    reservas canceladas liberen sus fechas (migración 009) y crea los cobros
-    adicionales de sábanas y ventanas (migración 010).
+    reservas canceladas liberen sus fechas (migración 009), crea los cobros
+    adicionales de sábanas y ventanas (migración 010) y hace que una
+    postulación pendiente no ocupe el cupo (migración 012).
     Cada paso se aplica una sola vez."""
     row = _row(conn.execute("""
         SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
@@ -2299,6 +2345,12 @@ def ensure_prices_keys(conn):
     ))
     if not (row and row["ready"]):
         _apply_sql_file(conn, EXTRAS_SCHEMA)
+    row = _row(conn.execute("""
+        SELECT position('pendiente' in pg_get_indexdef(
+            to_regclass('public.cleaning_assignments_active_slot_key'))) > 0 AS old_rule
+    """))
+    if row and row["old_rule"]:
+        _apply_sql_file(conn, APPLICATIONS_SCHEMA)
 
 
 def department_prices(conn):

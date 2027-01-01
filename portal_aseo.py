@@ -127,6 +127,7 @@ st.markdown(
     .job-place {{ color: {MUTED}; font-size: .92rem; }}
     .job-price {{ font-size: 1.3rem; font-weight: 800; color: {FUCHSIA_DARK}; white-space: nowrap; font-variant-numeric: tabular-nums; }}
     .job-date {{ font-weight: 600; margin-top: 8px; }}
+    .job-date.next {{ margin-top: 2px; }}
     .job-facts {{ margin-top: 8px; font-size: .92rem; }}
     .job-facts > div {{ display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid {LINE}; }}
     .job-facts > div:first-child {{ border-top: 0; }}
@@ -220,16 +221,12 @@ WORKER = None  # trabajadora autenticada en esta ejecución
 PAGES = {}
 
 
-def entry_date(row):
-    """Fecha de ingreso del huésped de la reserva (la que ve la trabajadora).
-    Si la reserva ya no existe, se muestra la fecha del aseo."""
-    raw = row.get("check_in")
-    day = aseo._as_date(str(raw)[:10]) if raw else aseo._as_date(row["service_date"])
-    return day
-
-
-def entry_text(row):
-    return "Ingreso: " + aseo.fecha_larga(entry_date(row))
+def dates_html(row):
+    """Cuándo sale el huésped y cuándo entra el siguiente."""
+    d = aseo.cleaning_dates(row)
+    pill = ' <span class="pill danger">Mismo día</span>' if d["same_day"] else ""
+    return (f'<div class="job-date">Sale gente: {esc(d["leaves"])}{pill}</div>'
+            f'<div class="job-date next">Entra gente: {esc(d["arrives"])}</div>')
 
 
 def esc(value):
@@ -475,8 +472,9 @@ def page_disponibles():
     if not rows:
         st.info("No hay aseos disponibles en este momento. Vuelve a revisar más tarde.")
     else:
-        st.caption("En orden de llegada: primero los huéspedes que ingresan antes. "
-                   "✓ para tomarlo, ✗ para quitarlo de tu lista.")
+        st.caption("El aseo se hace después de que sale la gente y antes de que entra la "
+                   "siguiente. ✓ para tomarlo, ✗ para quitarlo de tu lista. Un aseo sigue "
+                   "aquí hasta que la administración se lo asigna a alguien.")
     with st.container(key="grid_av"):
         for row in rows:
             with st.container(border=True, key=f"card_av_{row['id']}"):
@@ -494,17 +492,19 @@ def page_disponibles():
                         </div>
                         <div class="job-price">{esc(aseo.money(row['price']))}</div>
                     </div>
-                    <div class="job-date">{esc(entry_text(row))}</div>
+                    {dates_html(row)}
                     {facts([
-                        ("Hora de ingreso", row.get("check_in_time") or "15:00"),
                         ("Huéspedes", row.get("guests")),
-                        ("Próximo ingreso", aseo.fecha_corta(row["next_check_in"]) if row.get("next_check_in") else "Sin reserva próxima"),
                         ("Cupos", slots_text),
                     ])}
                     {instructions_box("Instrucciones", row.get("instructions"))}
                     """,
                     unsafe_allow_html=True,
                 )
+                if row["applied"]:
+                    st.markdown('<span class="pill warn">Pendiente de aprobación</span>',
+                                unsafe_allow_html=True)
+                    continue
                 with st.container(horizontal=True, key=f"av_actions_{row['id']}"):
                     take = st.button("Tomar aseo", key=f"take_{row['id']}", type="primary",
                                      icon=":material/check:", width="stretch")
@@ -529,8 +529,10 @@ def page_disponibles():
         with st.expander(f"Aseos que quitaste de tu lista ({len(hidden)})"):
             for row in hidden:
                 c1, c2 = st.columns([3, 2], vertical_alignment="center")
+                dates = aseo.cleaning_dates(row)
                 c1.markdown(f"**{esc(row['department_name'])}** · {esc(row['condo_name'])}  \n"
-                            f"{esc(entry_text(row))}")
+                            f"Sale gente: {esc(dates['leaves'])}  \n"
+                            f"Entra gente: {esc(dates['arrives'])}")
                 if c2.button("Volver a mostrar", key=f"restore_{row['id']}", width="stretch"):
                     with conexion() as conn:
                         aseo.restore_request(conn, row["id"], WORKER["id"])
@@ -562,7 +564,7 @@ def my_card(row, prefix):
                 </div>
                 <span class="pill {css}">{esc(label)}</span>
             </div>
-            <div class="job-date">{esc(entry_text(row))}</div>
+            {dates_html(row)}
             {facts([("Precio del servicio", aseo.money(row['price'])), *extra])}
             """,
             unsafe_allow_html=True,
@@ -673,7 +675,7 @@ def assignment_detail(assignment_id):
             </div>
             <span class="pill {css}">{esc(label)}</span>
         </div>
-        <div class="job-date">{esc(entry_text(row))}</div>
+        {dates_html(row)}
         """,
         unsafe_allow_html=True,
     )
@@ -681,10 +683,9 @@ def assignment_detail(assignment_id):
     info = [
         ("Precio del servicio", aseo.money(row["price"])),
         ("Te corresponde", aseo.money(row["earning_amount"]) if row.get("earning_amount") is not None else "Por definir"),
-        ("Hora de ingreso", row.get("check_in_time")),
         ("Huéspedes", row.get("guests")),
         ("Tomado el", aseo.fecha_hora(row["taken_at"])),
-        ("Cupo", f"{row['slot_number']} de {row['slots']}"),
+        ("Cupo", f"{row['slot_number']} de {row['slots']}" if approved else None),
         ("Compartido con", row.get("partners")),
         ("Inicio", aseo.fecha_hora(row["started_at"]) if row.get("started_at") else None),
         ("Término", aseo.fecha_hora(row["finished_at"]) if row.get("finished_at") else None),
@@ -710,7 +711,7 @@ def assignment_detail(assignment_id):
     if row["assignment_status"] == "pendiente":
         st.info("Tu postulación está pendiente. Te avisaremos cuando la administración la revise.")
         with st.popover("Retirar mi postulación", width="stretch"):
-            st.write("El cupo quedará libre para otra persona.")
+            st.write("La administración ya no te considerará para este aseo.")
             if st.button("Sí, retirar", key=f"withdraw_{assignment_id}", type="primary"):
                 try:
                     with conexion() as conn:
@@ -926,7 +927,7 @@ def page_ingresos():
                     <div class="job-head">
                         <div>
                             <div class="job-title">{esc(title)}</div>
-                            <div class="job-place">{esc(row['condo_name'])} · Ingreso {esc(aseo.fecha_corta(entry_date(row)))}</div>
+                            <div class="job-place">{esc(row['condo_name'])} · Aseo {esc(aseo.fecha_corta(row['service_date']))}</div>
                         </div>
                         <span class="pill {css}">{esc(label)}</span>
                     </div>
@@ -959,7 +960,7 @@ def page_calificaciones():
                     <div class="job-head">
                         <div>
                             <div class="job-title">{esc(row['department_name'])}</div>
-                            <div class="job-place">{esc(row['condo_name'])} · Ingreso {esc(aseo.fecha_corta(entry_date(row)))}</div>
+                            <div class="job-place">{esc(row['condo_name'])} · Aseo {esc(aseo.fecha_corta(row['service_date']))}</div>
                         </div>
                         {stars(row['score'])}
                     </div>
