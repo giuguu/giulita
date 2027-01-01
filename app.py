@@ -1810,11 +1810,9 @@ def delete_condo_image_if_unused(condo):
     condo_key = _slug_archivo(condo)
     conn = db()
     try:
-        remaining = conn.execute(
-            "SELECT COUNT(*) AS total FROM departments WHERE condo=?",
-            (condo,)
-        ).fetchone()["total"]
-        if int(remaining) == 0:
+        # La foto es una por edificio, aunque su nombre esté escrito distinto.
+        names = conn.execute("SELECT DISTINCT condo FROM departments").fetchall()
+        if all(_slug_archivo(row["condo"]) != condo_key for row in names):
             conn.execute("SELECT set_config('arriendos.borrado_confirmado', 'si', true)")  # al eliminar el último departamento del edificio
             conn.execute("DELETE FROM condo_images WHERE condo_key=?", (condo_key,))
             conn.commit()
@@ -3337,6 +3335,19 @@ def page_calendario():
 # DEPARTAMENTOS
 # =========================================================
 
+def group_departments_by_condo(departments):
+    """{edificio: departamentos}. Junta las distintas escrituras de un mismo
+    edificio (tildes, mayúsculas, espacios) bajo el nombre más usado."""
+    groups = {}
+    for d in departments:
+        groups.setdefault(_slug_archivo(d["condo"]), []).append(d)
+    result = {}
+    for deps in groups.values():
+        names = [str(d["condo"]).strip() for d in deps]
+        result[max(names, key=names.count)] = deps
+    return result
+
+
 def page_departamentos():
     page_section_header(
         "Departamentos",
@@ -3376,9 +3387,9 @@ def page_departamentos():
         new_owner_id = owner_labels.get(owner_choice) if owner_choice != "Sin asignar" else None
 
         clean_condo = condo.strip()
-        existing_condo_names = {str(d["condo"]).strip() for d in departments}
         same_existing = next(
-            (c for c in existing_condo_names if c.casefold() == clean_condo.casefold()),
+            (c for c in group_departments_by_condo(departments)
+             if _slug_archivo(c) == _slug_archivo(clean_condo)),
             None
         ) if clean_condo else None
 
@@ -3424,7 +3435,7 @@ def page_departamentos():
             if not clean_condo or not name.strip():
                 st.warning("Completa el edificio/condominio y el departamento.")
             else:
-                # Si el usuario escribió el mismo edificio con diferencias de mayúsculas,
+                # Si el usuario escribió el mismo edificio con otras mayúsculas o tildes,
                 # reutilizamos el nombre que ya existe para mantener todo agrupado.
                 final_condo = same_existing or clean_condo
 
@@ -3453,9 +3464,7 @@ def page_departamentos():
         st.info("No hay departamentos registrados.")
         return
 
-    condos = {}
-    for d in departments:
-        condos.setdefault(d["condo"], []).append(d)
+    condos = group_departments_by_condo(departments)
 
     st.markdown('<div class="section-title">Tus edificios</div>', unsafe_allow_html=True)
     st.caption("Presiona cada edificio para mostrar u ocultar sus departamentos.")
