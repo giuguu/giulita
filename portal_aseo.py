@@ -222,11 +222,14 @@ PAGES = {}
 
 
 def dates_html(row):
-    """Cuándo sale el huésped y cuándo entra el siguiente."""
+    """Desde cuándo está libre el departamento y cuándo llegan los turistas."""
     d = aseo.cleaning_dates(row)
     pill = ' <span class="pill danger">Mismo día</span>' if d["same_day"] else ""
-    return (f'<div class="job-date">Sale gente: {esc(d["leaves"])}{pill}</div>'
-            f'<div class="job-date next">Entra gente: {esc(d["arrives"])}</div>')
+    ready = f'<div class="job-date next">{esc(d["ready_by"])}</div>' if d["ready_by"] else ""
+    return (f'<div class="job-date">Aseo: {esc(aseo.fecha_corta(row["service_date"]))}{pill}</div>'
+            f'{ready}'
+            f'<div class="job-date next">Libre desde: {esc(d["free_from"])}</div>'
+            f'<div class="job-date next">Llegan turistas: {esc(d["arrives"])}</div>')
 
 
 def esc(value):
@@ -472,8 +475,8 @@ def page_disponibles():
     if not rows:
         st.info("No hay aseos disponibles en este momento. Vuelve a revisar más tarde.")
     else:
-        st.caption("El aseo se hace después de que sale la gente y antes de que entra la "
-                   "siguiente. ✓ para tomarlo, ✗ para quitarlo de tu lista. Un aseo sigue "
+        st.caption("El aseo se hace antes de que lleguen los turistas, desde que el "
+                   "departamento queda libre. ✓ para tomarlo, ✗ para quitarlo de tu lista. Un aseo sigue "
                    "aquí hasta que la administración se lo asigna a alguien.")
     with st.container(key="grid_av"):
         for row in rows:
@@ -531,8 +534,8 @@ def page_disponibles():
                 c1, c2 = st.columns([3, 2], vertical_alignment="center")
                 dates = aseo.cleaning_dates(row)
                 c1.markdown(f"**{esc(row['department_name'])}** · {esc(row['condo_name'])}  \n"
-                            f"Sale gente: {esc(dates['leaves'])}  \n"
-                            f"Entra gente: {esc(dates['arrives'])}")
+                            f"Libre desde: {esc(dates['free_from'])}  \n"
+                            f"Llegan turistas: {esc(dates['arrives'])}")
                 if c2.button("Volver a mostrar", key=f"restore_{row['id']}", width="stretch"):
                     with conexion() as conn:
                         aseo.restore_request(conn, row["id"], WORKER["id"])

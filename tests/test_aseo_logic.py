@@ -157,23 +157,29 @@ class OrderTests(unittest.TestCase):
 
 
 class CleaningDatesTests(unittest.TestCase):
-    def test_leaves_and_next_arrival(self):
+    def test_free_from_and_arrival(self):
         self.assertEqual(aseo.cleaning_dates({
-            "service_date": date(2027, 1, 17), "check_out_time": "12:00",
-            "next_check_in": "2027-01-30", "next_check_in_time": "16:00",
-        }), {"leaves": "domingo 17 de enero, 12:00",
-             "arrives": "sábado 30 de enero, 16:00", "same_day": False})
+            "service_date": date(2027, 1, 9),
+            "prev_check_out": "2027-01-07", "prev_check_out_time": "12:00",
+            "next_check_in": "2027-01-09", "next_check_in_time": "16:00",
+        }), {"free_from": "jueves 7 de enero, 12:00", "arrives": "sábado 9 de enero, 16:00",
+             "ready_by": "Debe estar listo antes de las 16:00", "same_day": False})
 
     def test_same_day_and_default_times(self):
         self.assertEqual(aseo.cleaning_dates({
-            "service_date": date(2027, 1, 30), "check_out_time": None,
-            "next_check_in": "2027-01-30", "next_check_in_time": "",
-        }), {"leaves": "sábado 30 de enero, 11:00",
-             "arrives": "sábado 30 de enero, 15:00", "same_day": True})
+            "service_date": date(2027, 1, 30), "prev_check_out": "2027-01-30",
+            "prev_check_out_time": None, "next_check_in": "2027-01-30", "next_check_in_time": "",
+        }), {"free_from": "sábado 30 de enero, 11:00", "arrives": "sábado 30 de enero, 15:00",
+             "ready_by": "Debe estar listo antes de las 15:00", "same_day": True})
 
-    def test_without_next_reservation(self):
-        dates = aseo.cleaning_dates({"service_date": date(2027, 2, 9)})
-        self.assertEqual((dates["arrives"], dates["same_day"]), ("sin reserva próxima", False))
+    def test_without_neighbouring_reservations(self):
+        self.assertEqual(aseo.cleaning_dates({"service_date": date(2027, 2, 9)}), {
+            "free_from": "sin reserva anterior", "arrives": "sin reserva próxima",
+            "ready_by": "", "same_day": False})
+
+    def test_date_set_by_hand_before_arrival(self):
+        self.assertEqual(aseo.cleaning_dates({
+            "service_date": date(2027, 1, 8), "next_check_in": "2027-01-09"})["ready_by"], "")
 
 
 if __name__ == "__main__":

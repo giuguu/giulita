@@ -379,17 +379,25 @@ def fecha_corta(value) -> str:
 
 
 def cleaning_dates(row) -> dict:
-    """Entre qué fechas se hace un aseo: cuándo sale el huésped (día del aseo)
-    y cuándo entra el siguiente huésped del departamento."""
-    def text(day, time, default):
-        return f"{fecha_larga(day).rsplit(' de ', 1)[0]}, {(time or '').strip() or default}"
-    leaves = _as_date(row["service_date"])
+    """Entre qué fechas se hace un aseo: desde cuándo está libre el
+    departamento y cuándo llegan los turistas para los que se prepara."""
+    def hour(time, default):
+        return (time or "").strip() or default
+
+    def text(day, time):
+        return f"{fecha_larga(day).rsplit(' de ', 1)[0]}, {time}"
+    free = _as_date(row["prev_check_out"]) if row.get("prev_check_out") else None
     arrives = _as_date(row["next_check_in"]) if row.get("next_check_in") else None
+    arrival_hour = hour(row.get("next_check_in_time"), "15:00")
     return {
-        "leaves": text(leaves, row.get("check_out_time"), "11:00"),
-        "arrives": (text(arrives, row.get("next_check_in_time"), "15:00")
-                    if arrives else "sin reserva próxima"),
-        "same_day": arrives == leaves,
+        "free_from": (text(free, hour(row.get("prev_check_out_time"), "11:00"))
+                      if free else "sin reserva anterior"),
+        "arrives": text(arrives, arrival_hour) if arrives else "sin reserva próxima",
+        # Solo si el día del aseo es el de la llegada; una fecha fijada a mano
+        # puede ser anterior.
+        "ready_by": (f"Debe estar listo antes de las {arrival_hour}"
+                     if arrives == _as_date(row["service_date"]) else ""),
+        "same_day": arrives is not None and arrives == free,
     }
 
 
@@ -903,16 +911,22 @@ def sync_requests(conn, since=None):
     return int(row["n"]) if row else 0
 
 
-# Próxima reserva vigente del departamento desde el día del aseo.
-_NEXT_CHECK_IN = """
+# Entre qué reservas del departamento cae el aseo: la última salida hasta el
+# día del aseo y la primera llegada desde ese día (incluida la propia reserva).
+_STAY_DATES = """
+    (SELECT MAX(left(r2.check_out, 10)) FROM reservations r2
+      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
+        AND left(r2.check_out, 10)::date <= cr.service_date) AS prev_check_out,
+    (SELECT r2.check_out_time FROM reservations r2
+      WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
+        AND left(r2.check_out, 10)::date <= cr.service_date
+      ORDER BY left(r2.check_out, 10) DESC, r2.id DESC LIMIT 1) AS prev_check_out_time,
     (SELECT MIN(left(r2.check_in, 10)) FROM reservations r2
       WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
-        AND left(r2.check_in, 10)::date >= cr.service_date
-        AND r2.id <> cr.origin_reservation_id) AS next_check_in,
+        AND left(r2.check_in, 10)::date >= cr.service_date) AS next_check_in,
     (SELECT r2.check_in_time FROM reservations r2
       WHERE r2.department_id=cr.department_id AND r2.status <> 'Cancelada'
         AND left(r2.check_in, 10)::date >= cr.service_date
-        AND r2.id <> cr.origin_reservation_id
       ORDER BY left(r2.check_in, 10), r2.id LIMIT 1) AS next_check_in_time
 """
 
@@ -929,7 +943,7 @@ _REQUEST_COUNTS = """
     (SELECT COALESCE(SUM(e.amount), 0) FROM cleaning_earnings e
        JOIN cleaning_assignments a ON a.id=e.assignment_id
       WHERE a.request_id=cr.id) AS distributed,
-""" + _NEXT_CHECK_IN
+""" + _STAY_DATES
 
 
 def list_requests(conn):
@@ -1051,7 +1065,7 @@ def set_request_price(conn, request_id, price):
 
 
 def set_request_date(conn, request_id, service_date):
-    """Fija la fecha del aseo o, con None, vuelve a la fecha de salida de la reserva."""
+    """Fija la fecha del aseo o, con None, vuelve a la fecha de llegada de la reserva."""
     with _transaction(conn):
         req = _lock_request(conn, request_id)
         if req["status"] not in OPEN_REQUEST:
@@ -1059,7 +1073,7 @@ def set_request_date(conn, request_id, service_date):
         manual = service_date is not None
         if not manual:
             row = _row(conn.execute(
-                "SELECT left(check_out, 10)::date AS d FROM reservations WHERE id=%s",
+                "SELECT left(check_in, 10)::date AS d FROM reservations WHERE id=%s",
                 (req["origin_reservation_id"],),
             ))
             if not row:
@@ -1377,7 +1391,7 @@ def ensure_dismissals(conn):
 
 
 def available_requests(conn, worker_id, dismissed=False):
-    """Aseos con cupo sin asignar, por fecha de salida del huésped. Con
+    """Aseos con cupo sin asignar, por fecha de llegada de los turistas. Con
     ``dismissed`` devuelve solo los que la trabajadora descartó (✗).
 
     Un aseo sigue aquí hasta que la administración aprueba a alguien;
@@ -1400,7 +1414,7 @@ def available_requests(conn, worker_id, dismissed=False):
                    SELECT 1 FROM cleaning_assignments a
                    WHERE a.request_id=cr.id AND a.worker_id=%s AND a.status='pendiente'
                ) AS applied,
-               {_NEXT_CHECK_IN}
+               {_STAY_DATES}
         FROM cleaning_requests cr
         LEFT JOIN reservations r ON r.id=cr.reservation_id
         WHERE cr.status IN ('abierta', 'en_proceso')
@@ -1533,7 +1547,7 @@ _MY_ASSIGNMENTS = """
            (g.assignment_id IS NOT NULL) AS has_general,
            (wn.assignment_id IS NOT NULL) AS has_windows,
            (l.assignment_id IS NOT NULL) AS has_laundry,
-""" + _NEXT_CHECK_IN + """
+""" + _STAY_DATES + """
     FROM cleaning_assignments a
     JOIN cleaning_requests cr ON cr.id=a.request_id
     LEFT JOIN reservations r ON r.id=cr.reservation_id
@@ -2287,6 +2301,7 @@ FREE_CANCELLED_SCHEMA = (Path(__file__).resolve().parent / "migrations"
                          / "009_cancelled_reservations_free_dates.sql")
 EXTRAS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "010_cleaning_extras.sql"
 APPLICATIONS_SCHEMA = Path(__file__).resolve().parent / "migrations" / "012_applications_keep_request_available.sql"
+BEFORE_ARRIVAL_SCHEMA = Path(__file__).resolve().parent / "migrations" / "013_cleaning_before_arrival.sql"
 
 # Cobros adicionales de un aseo finalizado (migración 010).
 EXTRA_KINDS = {"sabanas": "Sábanas", "ventanas": "Ventanas"}
@@ -2309,8 +2324,9 @@ def ensure_prices_keys(conn):
     (migración 006), deja el panel «Precios» como única fuente del precio
     (migración 007) activa la protección contra borrados (migración 008), hace que las
     reservas canceladas liberen sus fechas (migración 009), crea los cobros
-    adicionales de sábanas y ventanas (migración 010) y hace que una
-    postulación pendiente no ocupe el cupo (migración 012).
+    adicionales de sábanas y ventanas (migración 010), hace que una
+    postulación pendiente no ocupe el cupo (migración 012) y fecha cada aseo
+    en la llegada de los turistas (migración 013).
     Cada paso se aplica una sola vez."""
     row = _row(conn.execute("""
         SELECT to_regclass('public.cleaning_department_prices') IS NOT NULL
@@ -2351,6 +2367,13 @@ def ensure_prices_keys(conn):
     """))
     if row and row["old_rule"]:
         _apply_sql_file(conn, APPLICATIONS_SCHEMA)
+    row = _row(conn.execute("""
+        SELECT COALESCE(bool_or(position('v_res.check_out' in p.prosrc) > 0), FALSE) AS old_rule
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname='public' AND p.proname='cleaning_sync_reservation'
+    """))
+    if row and row["old_rule"]:
+        _apply_sql_file(conn, BEFORE_ARRIVAL_SCHEMA)
 
 
 def department_prices(conn):

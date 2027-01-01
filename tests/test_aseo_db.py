@@ -146,6 +146,7 @@ class AseoIntegrationTests(unittest.TestCase):
         raw.close()
         cls.app = load_app_functions(cls.dsn)
         cls.conn = Conn(cls.dsn)
+        aseo.ensure_prices_keys(cls.conn)
         cls.w1 = aseo.create_worker(cls.conn, "Ana Pérez", "ana", "limpieza2026", "ana@correo.cl")
         cls.w2 = aseo.create_worker(cls.conn, "Berta Soto", "berta", "limpieza2027")
         cls.w3 = aseo.create_worker(cls.conn, "Carla Ruiz", "carla", "limpieza2028")
@@ -190,7 +191,7 @@ class AseoIntegrationTests(unittest.TestCase):
     def test_01_reservation_creates_exactly_one_request(self):
         rid = self.reserve(start=5)
         req = self.request_for(rid)
-        self.assertEqual(req["service_date"], TODAY + timedelta(days=7))  # check-out
+        self.assertEqual(req["service_date"], TODAY + timedelta(days=5))  # llegada
         self.assertEqual(req["price"], 25000)
         self.assertEqual(req["price_source"], "departamento")
         # Editar la reserva varias veces no duplica la solicitud.
@@ -403,9 +404,9 @@ class AseoIntegrationTests(unittest.TestCase):
         aseo.save_rating(self.conn, a1, 5, positives="Muy prolija")
         aseo.save_rating(self.conn, a2, 3, improvements="Revisar cocina")
         self.assertEqual([r["score"] for r in aseo.worker_ratings(self.conn, self.w1)
-                          if r["service_date"] == TODAY + timedelta(days=22)], [5])
+                          if r["service_date"] == TODAY + timedelta(days=20)], [5])
         self.assertEqual([r["score"] for r in aseo.worker_ratings(self.conn, self.w2)
-                          if r["service_date"] == TODAY + timedelta(days=22)], [3])
+                          if r["service_date"] == TODAY + timedelta(days=20)], [3])
 
         # Distribución: nunca supera el precio (25.000) y no se duplica.
         with self.assertRaises(aseo.AseoError):
@@ -459,8 +460,15 @@ class AseoIntegrationTests(unittest.TestCase):
             self.dept_a, "Huésped", "", TODAY + timedelta(days=26), "15:00",
             TODAY + timedelta(days=29), "11:00", 2, 50000, 30, None, rid,
         )
+        req = self.request_for(rid)  # alargar la estadía no mueve el aseo
+        self.assertEqual(req["service_date"], TODAY + timedelta(days=26))
+        self.assertIsNone(req["schedule_changed_at"])
+        self.app["save_reservation"](
+            self.dept_a, "Huésped", "", TODAY + timedelta(days=27), "15:00",
+            TODAY + timedelta(days=29), "11:00", 2, 50000, 30, None, rid,
+        )
         req = self.request_for(rid)
-        self.assertEqual(req["service_date"], TODAY + timedelta(days=29))
+        self.assertEqual(req["service_date"], TODAY + timedelta(days=27))
         self.assertIsNotNone(req["schedule_changed_at"])
         # Cancelación y reactivación.
         self.app["cancel_reservation"](rid, "No viajó")
@@ -841,7 +849,7 @@ class AseoIntegrationTests(unittest.TestCase):
         cancelled = self.reserve(dept=self.dept_b, start=220)
         self.app["cancel_reservation"](cancelled, "Prueba")
         second = self.request_for(self.reserve(dept=self.dept_b, start=230, nights=10))
-        arrival = (TODAY + timedelta(days=230)).isoformat()
+        arrival = (TODAY + timedelta(days=211)).isoformat()
 
         def board(worker):
             return {r["id"]: r for r in aseo.available_requests(self.conn, worker)}
@@ -849,6 +857,11 @@ class AseoIntegrationTests(unittest.TestCase):
         before = board(self.w2)
         self.assertEqual(before[first["id"]]["next_check_in"], arrival)
         self.assertEqual(before[first["id"]]["next_check_in_time"], "15:00")
+        # El segundo queda libre al salir el primero; la cancelada no cuenta.
+        self.assertEqual(before[second["id"]]["prev_check_out"],
+                         (TODAY + timedelta(days=217)).isoformat())
+        self.assertEqual(before[second["id"]]["next_check_in"],
+                         (TODAY + timedelta(days=230)).isoformat())
         aid = aseo.take_request(self.conn, first["id"], self.w3)
         self.assertIn(first["id"], board(self.w2))
         aseo.approve_assignment(self.conn, aid)
@@ -859,6 +872,49 @@ class AseoIntegrationTests(unittest.TestCase):
         mine = aseo.get_my_assignment(self.conn, aid, self.w3)
         self.assertEqual(aseo.cleaning_dates(mine), aseo.cleaning_dates(before[first["id"]]))
         self.assertEqual(aseo.get_request(self.conn, first["id"])["next_check_in"], arrival)
+
+    def test_26_same_day_turnover(self):
+        self.reserve(dept=self.dept_b, start=250, nights=3)
+        req = self.request_for(self.reserve(dept=self.dept_b, start=253))
+        dates = aseo.cleaning_dates(aseo.get_request(self.conn, req["id"]))
+        self.assertTrue(dates["same_day"])
+        self.assertEqual(dates["ready_by"], "Debe estar listo antes de las 15:00")
+
+    def test_27_manual_date_returns_to_arrival(self):
+        req = self.request_for(self.reserve(dept=self.dept_b, start=260))
+        aseo.set_request_date(self.conn, req["id"], TODAY + timedelta(days=259))
+        aseo.sync_requests(self.conn)
+        self.assertEqual(self.request_for(req["origin_reservation_id"])["service_date"],
+                         TODAY + timedelta(days=259))
+        aseo.set_request_date(self.conn, req["id"], None)
+        self.assertEqual(self.request_for(req["origin_reservation_id"])["service_date"],
+                         TODAY + timedelta(days=260))
+
+    def test_28_migration_013_moves_only_unapproved(self):
+        sql = (ROOT / "migrations" / "003_cleaning_staff.sql").read_text(encoding="utf-8")
+        with self.conn._conn.cursor() as cur:
+            cur.execute(sql)  # regla anterior
+        self.conn.commit()
+        free, pending, approved, started = [
+            self.reserve(dept=self.dept_b, start=s) for s in (300, 310, 320, 330)]
+        ids = {r: self.request_for(r)["id"] for r in (free, pending, approved, started)}
+        self.assertEqual(self.request_for(free)["service_date"], TODAY + timedelta(days=302))
+        for r in (pending, approved, started):
+            self.conn.execute("INSERT INTO cleaning_assignments (request_id, worker_id, slot_number, "
+                              "status) VALUES (%s, %s, 1, %s)",
+                              (ids[r], self.w1, "pendiente" if r == pending else "aprobada"))
+        self.conn.execute("UPDATE cleaning_requests SET status='en_proceso' WHERE id=%s",
+                          (ids[started],))
+        self.conn.commit()
+        for _ in range(2):  # se aplica sola y es idempotente
+            aseo.ensure_prices_keys(self.conn)
+            aseo.sync_requests(self.conn)
+            got = [(self.request_for(r)["service_date"] - TODAY).days
+                   for r in (free, pending, approved, started)]
+            self.assertEqual(got, [300, 310, 322, 332])
+        aseo._apply_sql_file(self.conn, aseo.BEFORE_ARRIVAL_SCHEMA)
+        self.assertEqual((self.request_for(approved)["service_date"] - TODAY).days, 322)
+        self.assertEqual(self.request_for(approved)["status"], "abierta")
 
 
 if __name__ == "__main__":

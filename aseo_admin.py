@@ -187,7 +187,7 @@ def _requests_view():
         ).casefold())
     ]
     st.caption(f"{len(shown)} solicitudes. Cada reserva genera una sola solicitud de aseo; "
-               "se hace entre la salida del huésped y la entrada del siguiente.")
+               "se hace antes de que lleguen los turistas de esa reserva.")
     if not shown:
         if not rows:
             st.warning("No hay ninguna solicitud de aseo en la base de datos. Las solicitudes "
@@ -212,8 +212,12 @@ def _requests_view():
                         <span class="status-pill {css}">{esc(label)}</span>
                     </div>
                     <div class="row-meta">
-                        Sale gente: <b>{esc(dates['leaves'])}</b> ·
-                        Entra gente: <b>{esc(dates['arrives'])}</b>{same_day}
+                        Aseo: <b>{esc(aseo.fecha_corta(r['service_date']))}</b>
+                        {f"· {esc(dates['ready_by'])}" if dates['ready_by'] else ""}{same_day}
+                    </div>
+                    <div class="row-meta">
+                        Libre desde: <b>{esc(dates['free_from'])}</b> ·
+                        Llegan turistas: <b>{esc(dates['arrives'])}</b>
                     </div>
                     <div class="row-meta">
                         Precio <b>{esc(aseo.money(r['price']))}</b> ·
@@ -263,7 +267,7 @@ def _request_detail(request_id):
     with c1:
         _box([
             ("Fecha del aseo", aseo.fecha_larga(req["service_date"]).capitalize()
-             + (" (fijada a mano)" if req["service_date_manual"] else " (salida del huésped)")),
+             + (" (fijada a mano)" if req["service_date_manual"] else " (llegada de los turistas)")),
             ("Precio del servicio", aseo.money(req["price"])),
             ("Origen del precio", aseo.PRICE_SOURCE_LABELS.get(req["price_source"])),
             ("Cupos", f"{int(req['approved_count'])} ocupados de {req['slots']}"),
@@ -280,8 +284,8 @@ def _request_detail(request_id):
         _box([
             ("Reserva asociada", reservation),
             ("Estado de la reserva", req.get("reservation_status")),
-            ("Sale gente", dates["leaves"]),
-            ("Entra gente", dates["arrives"] + (" (mismo día)" if dates["same_day"] else "")),
+            ("Libre desde", dates["free_from"]),
+            ("Llegan turistas", dates["arrives"] + (" (mismo día)" if dates["same_day"] else "")),
             ("Dirección", req.get("address")),
         ])
     if req.get("guest") is not None:
@@ -418,7 +422,7 @@ def _settings_section(req):
                 if st.button("Cambiar fecha", key=f"aseo_date_set_{req['id']}", width="stretch"):
                     _run(aseo.set_request_date, "Fecha actualizada.", req["id"], new_date)
             if req["service_date_manual"]:
-                if st.button("Usar la fecha de salida de la reserva", key=f"aseo_date_auto_{req['id']}"):
+                if st.button("Usar la fecha de llegada de la reserva", key=f"aseo_date_auto_{req['id']}"):
                     _run(aseo.set_request_date, "Fecha restablecida.", req["id"], None)
 
 
