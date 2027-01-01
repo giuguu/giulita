@@ -18,7 +18,9 @@ def _run(db_connection, action, success, *args):
     try:
         with db_connection() as conn:
             action(conn, *args)
-    except aseo.AseoError as exc:
+    # La clase que usa cuenta.py: si Streamlit recarga solo aseo.py al publicar,
+    # aseo.AseoError pasa a ser otra clase y el aviso se vería como un error.
+    except cuenta.AseoError as exc:
         st.error(str(exc))
         return
     st.toast(success)
@@ -78,8 +80,12 @@ def liquidation_payment(db_connection, item, section):
                        f"{item['payment_items']} liquidaciones. Todas volverán a quedar pendientes.")
         else:
             st.caption("El pago no se borra; la liquidación vuelve a quedar pendiente.")
-        reason = st.text_input("Motivo", key=f"liq_void_reason_{suffix}")
-        if st.button("Confirmar anulación", key=f"liq_void_{suffix}", type="primary"):
+        with st.form(f"liq_void_form_{suffix}", border=False):
+            reason = st.text_input("Motivo (obligatorio)", key=f"liq_void_reason_{suffix}",
+                                   placeholder="Ej.: me equivoqué de liquidación")
+            confirmed = st.form_submit_button("Confirmar anulación", type="primary",
+                                              key=f"liq_void_{suffix}", width="stretch")
+        if confirmed:
             _run(db_connection, cuenta.void_owner_payment, "Pago anulado.",
                  item["owner_payment_id"], reason)
 
@@ -299,7 +305,7 @@ def _save_movement(db_connection, kind, amount, day, detail):
     try:
         with db_connection() as conn:
             cuenta.add_movement(conn, kind, amount, day, detail)
-    except aseo.AseoError as exc:
+    except cuenta.AseoError as exc:
         st.session_state["cuenta_mov_error"] = str(exc)
         return
     st.session_state["cuenta_mov_amount"] = 0
