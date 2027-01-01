@@ -28,6 +28,7 @@ from logic import (
     bank_option_label,
     calculate_owner_liquidation,
     canonical_bank_name,
+    condo_year_income,
     detect_bank_account_type,
     format_clp,
     mask_bank_account,
@@ -391,6 +392,8 @@ st.markdown(
     .report-table thead th, .report-table tbody td {{ border: 0; padding: 11px 16px; white-space: nowrap; }}
     .report-table thead th {{ color: {MUTED}; background: {PINK_SOFT}; font-weight: 600; font-size: .87rem; }}
     .report-table tbody td {{ border-top: 1px solid {LINE}; }}
+    .report-table.by-year th:first-child, .report-table.by-year td:first-child {{ position: sticky; left: 0; background: {PINK_SOFT}; font-weight: 600; }}
+    .report-table.by-year tbody tr:last-child td, .report-table.by-year td:nth-child(2) {{ font-weight: 700; }}
     .report-table tbody tr:hover {{ background: {PINK_SOFT}; }}
 
     /* ---------- Celular ---------- */
@@ -4158,7 +4161,7 @@ def page_propietarios():
 # REPORTES
 # =========================================================
 
-def _report_table(rows, numeric_columns=()):
+def _report_table(rows, numeric_columns=(), css_class=""):
     """Muestra una tabla compacta con la identidad rosada de la app."""
     if not rows:
         st.info("Sin datos para el período.")
@@ -4185,7 +4188,7 @@ def _report_table(rows, numeric_columns=()):
     st.markdown(
         f"""
         <div class="report-table-wrap">
-            <table class="report-table">
+            <table class="report-table {css_class}">
                 <thead><tr>{head}</tr></thead>
                 <tbody>{''.join(body)}</tbody>
             </table>
@@ -4754,8 +4757,133 @@ def list_owner_statements(owner_id=None):
         conn.close()
 
 
-def page_resumen_mensual():
-    st.markdown('<div class="section-title">Resumen mensual por propietario</div>', unsafe_allow_html=True)
+def condo_income_rows(by_arrival=False):
+    """Montos por condominio con su fecha: abonos recibidos o, con
+    ``by_arrival``, total de cada arriendo vigente según su llegada."""
+    if by_arrival:
+        sql = """SELECT d.condo, r.check_in AS day, r.total AS amount
+                 FROM reservations r JOIN departments d ON d.id=r.department_id
+                 WHERE r.status <> 'Cancelada'"""
+    else:
+        sql = """SELECT d.condo, p.payment_date AS day, p.amount
+                 FROM payments p
+                 JOIN reservations r ON r.id=p.reservation_id
+                 JOIN departments d ON d.id=r.department_id
+                 WHERE p.voided_at IS NULL"""
+    with db_connection() as conn:
+        return [dict(row) for row in conn.execute(sql).fetchall()]
+
+
+_AXIS_MONEY = (
+    "datum.value >= 1e6 ? '$' + replace(format(datum.value / 1e6, '.3~r'), '.', ',') + ' M' : "
+    "datum.value > 0 ? '$' + format(datum.value / 1e3, '.0f') + ' mil' : '$0'"
+)
+
+
+def annual_month_chart(values):
+    """Columnas con el monto de cada mes; rotula solo el mes más alto."""
+    labels = [name[:3].capitalize() for name in _MESES]
+    top = max(values)
+    data = pd.DataFrame({
+        "Mes": labels, "Nombre": [name.capitalize() for name in _MESES],
+        "Monto": values, "Valor": [money(v) for v in values],
+        "Rotulo": [money(v) if v == top and v else "" for v in values],
+    })
+    base = alt.Chart(data).encode(
+        x=alt.X("Mes:N", sort=labels, title=None, axis=alt.Axis(
+            labelColor=MUTED, labelAngle=0, labelOverlap=False, domainColor=LINE,
+            ticks=False, labelPadding=8)),
+        y=alt.Y("Monto:Q", title=None, scale=alt.Scale(domainMax=top * 1.12), axis=alt.Axis(
+            labelExpr=_AXIS_MONEY, tickCount=4, gridColor=LINE, labelColor=MUTED,
+            domain=False, ticks=False, labelPadding=8)),
+        tooltip=[alt.Tooltip("Nombre:N", title="Mes"), alt.Tooltip("Valor:N", title="Monto")],
+    )
+    bars = base.mark_bar(color=FUCHSIA, cornerRadiusTopLeft=4, cornerRadiusTopRight=4,
+                         width={"band": 0.62})
+    text = base.mark_text(dy=-9, color=TEXT, fontSize=13, fontWeight=600).encode(text="Rotulo:N")
+    return ((bars + text).properties(height=280, background="transparent")
+            .configure_axis(labelFontSize=12).configure_view(stroke=None))
+
+
+def annual_condo_chart(condos):
+    """Barras con el total del año de cada condominio, de mayor a menor."""
+    totals = [sum(values) for _, values in condos]
+    data = pd.DataFrame({
+        "Condominio": [name for name, _ in condos], "Monto": totals,
+        "Valor": [money(v) for v in totals],
+    })
+    base = alt.Chart(data).encode(
+        x=alt.X("Monto:Q", title=None, axis=None,
+                scale=alt.Scale(domainMax=max(totals) * 1.35)),
+        y=alt.Y("Condominio:N", sort=list(data["Condominio"]), title=None, axis=alt.Axis(
+            labelColor=TEXT, domain=False, ticks=False, labelPadding=10, labelLimit=150)),
+        tooltip=[alt.Tooltip("Condominio:N"), alt.Tooltip("Valor:N", title="Total del año")],
+    )
+    bars = base.mark_bar(color=FUCHSIA, cornerRadiusEnd=4, height=18)
+    text = base.mark_text(align="left", dx=6, color=TEXT, fontSize=13).encode(text="Valor:N")
+    return ((bars + text).properties(height=20 + 36 * len(condos), background="transparent")
+            .configure_axis(labelFontSize=13).configure_view(stroke=None))
+
+
+def page_resumen_anual():
+    st.markdown('<div class="section-title">Resumen anual por condominio</div>', unsafe_allow_html=True)
+    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
+    with c1:
+        year = int(st.number_input(
+            "Año", min_value=2024, max_value=2035,
+            value=today_cl().year, step=1, key="annual_year",
+        ))
+    with c2:
+        basis = st.radio(
+            "Qué mostrar", ["Dinero recibido", "Total de los arriendos"],
+            horizontal=True, key="annual_basis",
+        )
+    by_arrival = basis == "Total de los arriendos"
+    st.caption(
+        "Valor completo de las reservas vigentes, en el mes de llegada, aunque falte cobrarlo."
+        if by_arrival else
+        "Lo que pagaron los huéspedes, en el mes en que se registró cada pago. "
+        "Incluye la parte de los propietarios."
+    )
+    condos = condo_year_income(condo_income_rows(by_arrival), year)
+    if not condos:
+        st.info(f"No hay montos registrados en {year}.")
+    else:
+        monthly = [sum(values[m] for _, values in condos) for m in range(12)]
+        best = max(range(12), key=monthly.__getitem__)
+        _metric_grid([
+            (f"Total {year}", money(sum(monthly))),
+            (f"Mejor mes: {_MESES[best]}", money(monthly[best])),
+            (f"Mayor monto: {condos[0][0]}", money(sum(condos[0][1]))),
+        ], accent=True)
+        by_name = dict(condos)
+        st.markdown('<div class="section-title">Por mes</div>', unsafe_allow_html=True)
+        options = ["Todos", *by_name]
+        if st.session_state.get("annual_condo") not in options:
+            st.session_state["annual_condo"] = "Todos"  # el año elegido no lo tiene
+        chosen = st.selectbox("Condominio", options, key="annual_condo")
+        st.altair_chart(annual_month_chart(by_name.get(chosen, monthly)),
+                        width="stretch")
+        st.markdown('<div class="section-title">Por condominio</div>', unsafe_allow_html=True)
+        st.altair_chart(annual_condo_chart(condos), width="stretch")
+        st.markdown('<div class="section-title">Detalle por mes</div>', unsafe_allow_html=True)
+        month_labels = [name[:3].capitalize() for name in _MESES]
+        _report_table(
+            [
+                {"Condominio": name, "Total año": money(sum(values)),
+                 **{label: money(value) if value else "—"
+                    for label, value in zip(month_labels, values)}}
+                for name, values in [*condos, ("Total", monthly)]
+            ],
+            numeric_columns=("Total año", *month_labels),
+            css_class="by-year",
+        )
+
+    with st.expander("Pagar un mes completo a un propietario"):
+        page_estado_cuenta_propietario()
+
+
+def page_estado_cuenta_propietario():
     st.caption(
         "Agrupa las liquidaciones de un mes, guarda el estado de cuenta y "
         "marca cuándo fue pagado al propietario."
@@ -4926,8 +5054,60 @@ def _edit_owner_liquidation(reservation_id):
     st.session_state.liq_view = "Preparar liquidación"
 
 
+def _liquidation_cards(documents, payments_by_id, section):
+    """Tarjetas de liquidaciones. ``section`` distingue los botones cuando la
+    misma liquidación sale en Pendientes y en Historial."""
+    for i, document in enumerate(documents):
+        if i % 3 == 0:
+            columns = st.columns(3, gap="medium")
+        sid = int(document["id"])
+        guest = html_escape(str(document.get("guest_name") or "Sin nombre"))
+        condo_name = html_escape(str(document.get("condo_name") or ""))
+        dept_name = html_escape(str(document.get("department_name") or ""))
+        owner = html_escape(str(document.get("owner_name") or "Sin registrar"))
+        arrival = date.fromisoformat(str(document["check_in"])[:10]).strftime("%d/%m/%Y")
+        departure = date.fromisoformat(str(document["check_out"])[:10]).strftime("%d/%m/%Y")
+        with columns[i % 3]:
+            with st.container(border=True, key=f"card_liq_{section}_{sid}"):
+                st.markdown(f"""
+                    <div class="liq-card-inner">
+                        <span class="liq-card-tag">Llegada · {arrival}</span>
+                        <div class="liq-card-guest">{guest}</div>
+                        <div class="liq-card-department">{dept_name} · {condo_name}</div>
+                        <div class="liq-card-meta">
+                            <strong>Salida:</strong> {departure}<br>
+                            <strong>Propietario:</strong> {owner}<br>
+                            <strong>Comprobante:</strong> LIQ-{sid:06d}
+                        </div>
+                        <div class="liq-card-result">
+                            <span class="liq-card-result-label">Para el propietario</span>
+                            <span class="liq-card-result-amount">{format_clp(document['owner_net'])}</span>
+                        </div>
+                    </div>
+                """, unsafe_allow_html=True)
+                action_pdf, action_edit = st.columns([1.2, 0.8], gap="small")
+                with action_pdf:
+                    try:
+                        pdf_bytes = owner_liquidation_pdf(document)
+                    except ImportError:
+                        st.caption("Falta ReportLab para descargar PDFs.")
+                    else:
+                        st.download_button(
+                            "Descargar PDF", data=pdf_bytes,
+                            file_name=f"liquidacion_{sid:06d}_{_slug_archivo(document['guest_name'])}.pdf",
+                            mime="application/pdf", key=f"liq_pdf_{section}_{sid}",
+                            use_container_width=True
+                        )
+                with action_edit:
+                    st.button(
+                        "Editar", key=f"liq_edit_{section}_{sid}", use_container_width=True,
+                        on_click=_edit_owner_liquidation, args=(int(document["reservation_id"]),),
+                    )
+                if sid in payments_by_id:
+                    cuenta_admin.liquidation_payment(db_connection, payments_by_id[sid], section)
+
+
 def page_historial_liquidaciones():
-    st.markdown('<div class="section-title">Liquidaciones guardadas</div>', unsafe_allow_html=True)
     statements = list_owner_liquidations()
     if not statements:
         st.info("Todavía no hay liquidaciones guardadas. Puedes crear una en Preparar liquidación.")
@@ -4960,59 +5140,31 @@ def page_historial_liquidaciones():
         st.warning(CUENTA_AVISO)
 
     visible = filter_owner_liquidations(statements, condo, department, search)
-    st.caption(f"Mostrando {len(visible)} de {len(statements)} liquidaciones, ordenadas por fecha de llegada.")
     if not visible:
         st.info("No hay liquidaciones que coincidan con los filtros.")
         return
 
-    for i, document in enumerate(visible):
-        if i % 3 == 0:
-            columns = st.columns(3, gap="medium")
-        sid = int(document["id"])
-        guest = html_escape(str(document.get("guest_name") or "Sin nombre"))
-        condo_name = html_escape(str(document.get("condo_name") or ""))
-        dept_name = html_escape(str(document.get("department_name") or ""))
-        owner = html_escape(str(document.get("owner_name") or "Sin registrar"))
-        arrival = date.fromisoformat(str(document["check_in"])[:10]).strftime("%d/%m/%Y")
-        departure = date.fromisoformat(str(document["check_out"])[:10]).strftime("%d/%m/%Y")
-        with columns[i % 3]:
-            with st.container(border=True, key=f"card_liq_{sid}"):
-                st.markdown(f"""
-                    <div class="liq-card-inner">
-                        <span class="liq-card-tag">Llegada · {arrival}</span>
-                        <div class="liq-card-guest">{guest}</div>
-                        <div class="liq-card-department">{dept_name} · {condo_name}</div>
-                        <div class="liq-card-meta">
-                            <strong>Salida:</strong> {departure}<br>
-                            <strong>Propietario:</strong> {owner}<br>
-                            <strong>Comprobante:</strong> LIQ-{sid:06d}
-                        </div>
-                        <div class="liq-card-result">
-                            <span class="liq-card-result-label">Para el propietario</span>
-                            <span class="liq-card-result-amount">{format_clp(document['owner_net'])}</span>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
-                action_pdf, action_edit = st.columns([1.2, 0.8], gap="small")
-                with action_pdf:
-                    try:
-                        pdf_bytes = owner_liquidation_pdf(document)
-                    except ImportError:
-                        st.caption("Falta ReportLab para descargar PDFs.")
-                    else:
-                        st.download_button(
-                            "Descargar PDF", data=pdf_bytes,
-                            file_name=f"liquidacion_{sid:06d}_{_slug_archivo(document['guest_name'])}.pdf",
-                            mime="application/pdf", key=f"liq_pdf_card_{sid}",
-                            use_container_width=True
-                        )
-                with action_edit:
-                    st.button(
-                        "Editar", key=f"liq_edit_card_{sid}", use_container_width=True,
-                        on_click=_edit_owner_liquidation, args=(int(document["reservation_id"]),),
-                    )
-                if sid in payments_by_id:
-                    cuenta_admin.liquidation_payment(db_connection, payments_by_id[sid])
+    # Sin el registro de pagos no se sabe cuáles están pendientes.
+    pending = [
+        d for d in reversed(visible)  # la llegada más antigua primero
+        if int(d["id"]) in payments_by_id
+        and payments_by_id[int(d["id"])]["status"] != "Anulada"
+        and not payments_by_id[int(d["id"])]["owner_payment_id"]
+    ]
+    if payments_by_id:
+        st.markdown('<div class="section-title">Pendientes de pago</div>', unsafe_allow_html=True)
+        if pending:
+            total = sum(int(d["owner_net"]) for d in pending)
+            st.caption(f"{_plural(len(pending), 'liquidación', 'liquidaciones')} por pagar a "
+                       f"propietarios · Total {format_clp(total)}. Primero la llegada más antigua.")
+            _liquidation_cards(pending, payments_by_id, "pend")
+        else:
+            st.success("No hay liquidaciones pendientes de pago.")
+
+    st.markdown('<div class="section-title">Historial</div>', unsafe_allow_html=True)
+    st.caption(f"Todas, pagadas y pendientes: mostrando {len(visible)} de {len(statements)}, "
+               "desde la llegada más reciente.")
+    _liquidation_cards(visible, payments_by_id, "hist")
 
 
 def page_preparar_liquidacion():
@@ -5246,13 +5398,13 @@ def page_liquidaciones():
         st.session_state.liq_view = "Historial"
     view = st.segmented_control(
         "Vista de liquidaciones",
-        ["Historial", "Preparar liquidación", "Resumen mensual"],
+        ["Historial", "Preparar liquidación", "Resumen anual"],
         key="liq_view", label_visibility="collapsed"
     )
     if view == "Preparar liquidación":
         page_preparar_liquidacion()
-    elif view == "Resumen mensual":
-        page_resumen_mensual()
+    elif view == "Resumen anual":
+        page_resumen_anual()
     else:
         page_historial_liquidaciones()
 

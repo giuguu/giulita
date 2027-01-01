@@ -15,6 +15,7 @@ from logic import (
     bank_option_label,
     calculate_owner_liquidation,
     canonical_bank_name,
+    condo_year_income,
     detect_bank_account_type,
     format_clp,
     mask_bank_account,
@@ -262,6 +263,24 @@ class BankDataTests(unittest.TestCase):
         self.assertIn("cooperativas", bank_option_label("Coopeuch"))
         self.assertIn("entidades financieras", bank_option_label("Tenpo"))
         self.assertIn("Cuenta RUT", BANK_ACCOUNT_TYPES)
+
+
+
+class CondoYearIncomeTests(unittest.TestCase):
+    def test_groups_by_condo_and_month(self):
+        rows = [
+            {"condo": "Serena Pacífico", "day": "2027-01-05", "amount": 100},
+            {"condo": "Serena Pacífico", "day": date(2027, 1, 31), "amount": 50},
+            {"condo": "serena  Pacifico ", "day": "2027-12-01", "amount": 25},
+            {"condo": "Oceanic", "day": "2027-01-01", "amount": 300},
+            {"condo": "Oceanic", "day": "2026-12-31", "amount": 999},
+            {"condo": "Oceanic", "day": "", "amount": 999},
+        ]
+        result = condo_year_income(rows, 2027)
+        self.assertEqual([name for name, _ in result], ["Oceanic", "Serena Pacífico"])
+        self.assertEqual(result[0][1], [300] + [0] * 11)
+        self.assertEqual(result[1][1], [150] + [0] * 10 + [25])
+        self.assertEqual(condo_year_income(rows, 2025), [])
 
 
 if __name__ == "__main__":

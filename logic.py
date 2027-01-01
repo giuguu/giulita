@@ -36,6 +36,7 @@ __all__ = [
     "payment_status",
     "pending_amount",
     "payment_totals",
+    "condo_year_income",
     "nights_between",
     "validate_date_range",
     "season_price_for",
@@ -319,6 +320,28 @@ def payment_totals(payments) -> int:
             continue
         total += int(payment.get("amount") or 0)
     return total
+
+
+def condo_year_income(rows, year):
+    """Montos por condominio y mes de un año: [(condominio, [12 montos])].
+
+    Cada fila trae ``condo``, ``day`` (fecha) y ``amount``. Las distintas
+    escrituras de un mismo condominio (tildes, mayúsculas, espacios) se suman
+    juntas, con el nombre más usado. Ordena de mayor a menor total.
+    """
+    months, names = {}, {}
+    for row in rows:
+        day = str(row["day"] or "")[:10]
+        if day[:4] != str(int(year)):
+            continue
+        name = " ".join(str(row["condo"] or "").split()) or "Sin condominio"
+        plain = unicodedata.normalize("NFKD", name.casefold())
+        key = "".join(c for c in plain if not unicodedata.combining(c))
+        months.setdefault(key, [0] * 12)[int(day[5:7]) - 1] += int(row["amount"] or 0)
+        spellings = names.setdefault(key, {})
+        spellings[name] = spellings.get(name, 0) + 1
+    result = [(max(names[key], key=names[key].get), values) for key, values in months.items()]
+    return sorted(result, key=lambda item: (-sum(item[1]), item[0]))
 
 
 def nights_between(check_in, check_out) -> int:

@@ -49,9 +49,11 @@ def _payment_form(key, amount, note=""):
     return None
 
 
-def liquidation_payment(db_connection, item):
-    """Estado de pago de una liquidación y botón para pagarla o anularla."""
+def liquidation_payment(db_connection, item, section):
+    """Estado de pago de una liquidación y botón para pagarla o anularla.
+    ``section`` evita claves repetidas si sale dos veces en la página."""
     lid = int(item["id"])
+    suffix = f"{section}_{lid}"
     if item["status"] == "Anulada":
         st.markdown('<span class="status-pill danger">Anulada</span>', unsafe_allow_html=True)
         return
@@ -60,7 +62,7 @@ def liquidation_payment(db_connection, item):
                     unsafe_allow_html=True)
         with st.popover("Marcar pagada", width="stretch"):
             data = _payment_form(
-                f"liq_pay_form_{lid}", item["owner_net"],
+                f"liq_pay_form_{suffix}", item["owner_net"],
                 f"Tu comisión de {format_clp(item['commission_amount'])} pasa a estar ganada.")
             if data:
                 _run(db_connection, cuenta.pay_liquidations, "Pago al propietario registrado.",
@@ -76,8 +78,8 @@ def liquidation_payment(db_connection, item):
                        f"{item['payment_items']} liquidaciones. Todas volverán a quedar pendientes.")
         else:
             st.caption("El pago no se borra; la liquidación vuelve a quedar pendiente.")
-        reason = st.text_input("Motivo", key=f"liq_void_reason_{lid}")
-        if st.button("Confirmar anulación", key=f"liq_void_{lid}", type="primary"):
+        reason = st.text_input("Motivo", key=f"liq_void_reason_{suffix}")
+        if st.button("Confirmar anulación", key=f"liq_void_{suffix}", type="primary"):
             _run(db_connection, cuenta.void_owner_payment, "Pago anulado.",
                  item["owner_payment_id"], reason)
 
