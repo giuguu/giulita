@@ -1966,12 +1966,13 @@ def page_inicio():
     income = sum(r["total"] for r in month_res)
     nights = sum(r["nights"] for r in month_res)
     pending = sum(max(r["total"] - r["paid"], 0) for r in month_res)
+    month_name = _MESES[current_month - 1]
 
     _metric_grid([
-        ("Ingresos del mes", money(income)),
+        (f"Total reservado en {month_name}", money(income)),
         ("Reservas del mes", len(month_res)),
         ("Noches arrendadas", nights),
-        ("Saldo pendiente", money(pending)),
+        (f"Por cobrar de {month_name}", money(pending)),
     ], accent=True)
 
     st.markdown('<div class="section-title">Próximos arriendos</div>', unsafe_allow_html=True)

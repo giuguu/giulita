@@ -131,7 +131,7 @@ def previously_paid(db_connection):
 # =========================================================
 
 def render(db_connection, header, metric_grid):
-    header("Mi cuenta", "Tu comisión ganada y el saldo para comparar con tu banco.")
+    header("Mi cuenta", "Compara la plata de tus arriendos con la de tu banco.")
     with db_connection() as conn:
         opening = cuenta.get_opening(conn)
         items = cuenta.liquidations(conn)
@@ -139,6 +139,16 @@ def render(db_connection, header, metric_grid):
         manual = cuenta.manual_movements(conn)
     summary = cuenta.commission_summary(
         items, [m for m in manual if m["kind"] == "retiro_comision"], opening)
+
+    _section("Arriendos y banco")
+    if opening:
+        _balance(opening, movements, summary, metric_grid)
+    else:
+        st.info("Para empezar, escribe cuánto había en tu cuenta al terminar un día. "
+                "Desde el día siguiente la app suma y resta sola.")
+    with st.expander("Cambiar el saldo inicial" if opening else "Registrar el saldo inicial",
+                     expanded=not opening):
+        _opening_form(db_connection, opening)
 
     _section("Mi comisión")
     metric_grid([
@@ -151,16 +161,6 @@ def render(db_connection, header, metric_grid):
     st.caption("Ganada: de liquidaciones que ya pagaste al propietario. "
                "Por ganar: de liquidaciones guardadas que aún no pagas.")
     _commission_detail(items)
-
-    _section("Saldo de la cuenta")
-    if opening:
-        _balance(opening, movements, summary, metric_grid)
-    else:
-        st.info("Para empezar, escribe cuánto había en tu cuenta al terminar un día. "
-                "Desde el día siguiente la app suma y resta sola.")
-    with st.expander("Cambiar el saldo inicial" if opening else "Registrar el saldo inicial",
-                     expanded=not opening):
-        _opening_form(db_connection, opening)
 
     _section("Registrar otro movimiento")
     _movement_form(db_connection, summary)
@@ -197,25 +197,33 @@ def _commission_detail(items):
 
 def _balance(opening, movements, summary, metric_grid):
     result = cuenta.account_balance(opening, movements, aseo.today_cl())
-    metric_grid([
-        ("Saldo calculado", format_clp(result["balance"])),
-        ("De eso, mi comisión", format_clp(summary["available"])),
-        ("Por pagar a propietarios", format_clp(summary["owed"])),
-    ], accent=True)
-    st.caption(f"Parte de {format_clp(opening['amount'])} al terminar el "
-               f"{aseo.fecha_hora(opening['opening_date'])}.")
     bank = st.number_input("¿Qué saldo muestra tu banco hoy?", value=None, step=1000,
                            key="cuenta_bank", placeholder="Escribe el saldo del banco")
-    if bank is not None:
-        diff = int(bank) - result["balance"]
-        if diff == 0:
-            st.success("Cuadra: el banco y la app tienen el mismo saldo.")
-        elif diff > 0:
-            st.warning(f"En el banco hay {format_clp(diff)} más que en la app. "
-                       "Puede faltar registrar un abono u otro ingreso.")
-        else:
-            st.warning(f"En el banco hay {format_clp(-diff)} menos que en la app. "
-                       "Puede faltar registrar un pago, un gasto o un retiro.")
+    diff = None if bank is None else int(bank) - result["balance"]
+    label = "Diferencia"
+    if diff:
+        label = "Te sobra" if diff > 0 else "Te falta"
+    metric_grid([
+        ("Según los arriendos", format_clp(result["balance"])),
+        ("En tu banco", "—" if bank is None else format_clp(bank)),
+        (label, "—" if diff is None else format_clp(abs(diff))),
+    ], accent=True)
+    if diff is None:
+        st.info("Escribe el saldo de tu banco para ver si te falta o te sobra plata.")
+    elif diff == 0:
+        st.success("Cuadra: no te falta ni te sobra plata.")
+    elif diff > 0:
+        st.warning(f"Te sobran {format_clp(diff)}: en el banco hay más de lo que debería haber "
+                   "según los arriendos. Puede faltar registrar un abono u otro ingreso.")
+    else:
+        st.error(f"Te faltan {format_clp(-diff)}: en el banco hay menos de lo que debería haber "
+                 "según los arriendos. Si no falta registrar un pago, un gasto o un retiro, "
+                 "es plata que debes reponer en la cuenta.")
+    st.caption(f"Según los arriendos: parte de {format_clp(opening['amount'])} al terminar el "
+               f"{aseo.fecha_hora(opening['opening_date'])}, suma lo que entró y resta lo que "
+               f"salió. Incluye {format_clp(summary['available'])} de tu comisión sin retirar. "
+               "Las liquidaciones pendientes de pago a propietarios suman "
+               f"{format_clp(summary['owed'])}.".replace("$", r"\$"))  # evita el modo fórmula
     if result["rows"]:
         st.dataframe([{
             "Fecha": aseo.fecha_hora(m["moved_on"]),
