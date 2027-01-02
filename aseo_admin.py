@@ -80,6 +80,13 @@ def _box(rows):
                 unsafe_allow_html=True)
 
 
+def _card(html):
+    """Dibuja una tarjeta. Se quitan las líneas vacías (un dato opcional que
+    falta): Streamlit mostraría lo que sigue como código."""
+    lines = (line.strip() for line in html.splitlines())
+    st.markdown(" ".join(line for line in lines if line), unsafe_allow_html=True)
+
+
 def _run(action, success, *args, **kwargs):
     """Ejecuta una acción con una conexión nueva y muestra el resultado."""
     try:
@@ -204,7 +211,7 @@ def _requests_view():
                     if dates["same_day"] else "")
         col1, col2 = st.columns([5, 1], vertical_alignment="center")
         with col1:
-            st.markdown(
+            _card(
                 f"""
                 <div class="detail-box compact">
                     <div class="row-head">
@@ -226,8 +233,7 @@ def _requests_view():
                     <div class="row-meta">{esc(r['active_workers'] or 'Sin trabajadoras')}
                         {f" · {int(r['pending_count'])} por aprobar" if int(r['pending_count']) else ""}</div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with col2:
             if st.button("Gestionar", key=f"aseo_open_{r['id']}", width="stretch"):
@@ -688,7 +694,7 @@ def _workers_view():
         with col1:
             pill = ("ok", "Activa") if w["active"] else ("danger", "Inactiva")
             avg = f"{w['avg_score']}/5 ({w['ratings_count']})" if w["ratings_count"] else "sin calificaciones"
-            st.markdown(
+            _card(
                 f"""
                 <div class="detail-box compact">
                     <div class="row-head">
@@ -701,8 +707,7 @@ def _workers_view():
                         <b>{w['services_open']}</b> · Compartidos <b>{w['shared_count']}</b> ·
                         Calificación <b>{esc(avg)}</b></div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
         with col2:
             if st.button("Ver ficha", key=f"aseo_worker_{w['id']}", width="stretch"):
